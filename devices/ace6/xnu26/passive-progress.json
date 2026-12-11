@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "purpose": "offline native XNU progress backup",
+  "prior_kernel_sha256": "94e79871b41b126c2f73594681de2033a5484c305bcf4ecee9d939944586f045",
+  "kernel_sha256": "4b176aeb09b8188caccf72905f8ac8064f508ade80d6007b4fc0ac052af76592",
+  "screen_source_sha256": "d3d0c137a273d85d94592b3007f9c27e592fe6a929f2b2bbcaaf2d0ba5726cf0",
+  "root_sha256": "83db952c34935f2bd4c5e5edc6531b110b240d2c8d402e75bfdaa1b23883cceb",
+  "root_pa": "0x905940000",
+  "tree_pa": "0x905d40000",
+  "slot_file_offset": "0x5427f0",
+  "slot_va": "0xfffffff0075467f0",
+  "slot_pa": "0x9035467f0",
+  "native_glyph_row_zero_based": 2,
+  "columns": 52,
+  "glyph_width_pixels": 8,
+  "glyph_height_pixels": 16,
+  "visible_page_size": 16384,
+  "visible_page_offsets": ["0x24000", "0x28000", "0x2c000", "0x30000", "0x34000", "0x38000"],
+  "final_glyph_byte_offset": "0x3ac9f",
+  "fields": ["PE", "VM", "FB", "VC", "BSD", "MD0", "APFS"],
+  "userspace_claim": false,
+  "device_launch_authorized": false
+}

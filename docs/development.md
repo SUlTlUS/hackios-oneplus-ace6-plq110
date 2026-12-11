@@ -1,0 +1,131 @@
+# 开发指南
+
+本文说明如何从源码构建 **一加 Ace 6（`PLQ110`）** 的 XNU 26 板级内核、`md1` 辅助卷、Mu-Silicium UEFI 引导镜像，以及如何安全刷入 `boot_b` 并在活机上调试。只想体验请阅读[体验说明](user-guide.md)；硬件差异对照见[架构总览](plan/architecture.md)。
+
+## 1. 开发环境
+
+| 产物 | 依赖 | 说明 |
+|---|---|---|
+| XNU 12377 内核与 Ace 6 板级覆盖 | macOS + Xcode（iPhoneOS SDK 26.x） | `tools/ace6/mac/ram/k90_board_kernel.py` 基于基线编译数据库增量重编并链接 |
+| 用户态工具、注入库（arm64e）与 APFS 辅助卷 | macOS + Xcode (`clang` / `codesign`) | `tools/ace6/mac/local/patch_md1_align.py` 编译注入库并调用 `mkapfs.py` |
+| Mu-Silicium UEFI (`plq110Pkg`) 与 `boot.img` | LLVM (`clang` / `lld-link` / `llvm-objcopy`)、GNU make、EDK2 BaseTools、Python 3 | `tools/ace6/mac/local/k90_mu_package.py` 打包原厂高通 USB DXE 栈、UEFI FD、XNUP 载荷与 AVB 页脚 |
+| Mesa / AIR 或 Linux 工具（可选） | Docker（见 [docker/README.md](../docker/README.md)） | 与 K90 上游共享容器环境 |
+
+同时需要安装 `adb`、`fastboot` 与 Git。
+
+## 2. 源码与目录分工
+
+- `devices/ace6/`：Ace 6 专属板级代码：
+  - `identity_v54.h`：iPhone 17 Pro Max（`V54AP`）设备树身份表。
+  - `loader-k90-ufs-*.h`、`k90-usb-bridge.c`：PLQ110 UFS 主控轮询/写保护与 USB 桥接。
+  - `xnu26/`：板级平台覆盖（`plq110-launchd-board.inc`、`plq110-k90-services.inc`、`plq110-input.c`、`plq110-s3910-*`、`plq110-ufs-*`、`k90-gpu/`）。
+- `tools/ace6/mac/ram/k90_board_kernel.py`：基于 K90 驻留内核基线，应用 Ace 6 专属内核补丁（双 TFA9865 功放、PMIH010X 触觉、LUN 0/4 只读 GPT、ADSP 内存窗口、前后摄 IMX471 / IMX906 驱动、SSC 传感器订阅等）并链接输出 `mach.k90-board.bin`。
+- `tools/ace6/mac/local/patch_md1_align.py`：克隆并修补 `ace6-ios-md1.apfs`，禁用 `fskitd` 崩溃循环、合入 K90 测试工具、经 `mkcameraresources.py` 过滤打包 `CMCaptureResources/V57`、写入后摄 `camera-ovx8000-wide-mode24.tab` 并编译注入 `libannibale-camv57.dylib`。
+- `tools/ace6/mac/local/k90_mu_package.py`：调用 `ace6_mkpayload.py` 组装 XNUP 载荷（`kernel` + `md0` + `md1` + `v54` 身份 + `1320x2868` 显示参数），编译 Mu-Silicium `SILICIUM_UEFI.fd`，生成 `ram-verify.img` 与带 AVB 页脚的 96 MiB `boot.img`。
+- `tools/ace6/mac/local/k90_flash_slot_b.py`：刷前校验（`preflight`）、内存验证（`ram-verify`）、`boot_b` 刷写激活（`flash-activate`）与安全回滚（`rollback`）。
+
+## 3. 增量构建流水线
+
+在工作区根目录依次执行三步：
+
+### 3.1 构建 `md1` 辅助卷
+
+```sh
+python3 tools/ace6/mac/local/patch_md1_align.py
+```
+
+输出新的 `out/ace6/mac-build/ios-volumes-align-*/ace6-ios-md1.apfs`（自动核对所有文件 SHA-256 与 Metal 配置）。
+
+### 3.2 构建 Ace 6 板级内核
+
+```sh
+python3 tools/ace6/mac/ram/k90_board_kernel.py
+```
+
+输出新的 `out/ace6/mac-build/k90-board-kernel-*/mach.k90-board.bin` 与 `review.json`（自动迭代收敛内核与 `md1` 物理布局）。
+
+### 3.3 封装 Mu-Silicium `boot.img`
+
+`k90_mu_package.py` 默认自动发现最新构建的 `loader-candidate.efi`、`mach.k90-board.bin` 与 `ios-volumes-align-*` 目录，也支持通过 `--loader`、`--kernel`、`--volumes`、`--dtb`、`--wifi-mac-file` 显式指定本机输入（不硬编码任何单机哈希或 MAC）：
+
+```sh
+python3 tools/ace6/mac/local/k90_mu_package.py \
+  --tag osmuv54r \
+  --identity v54 \
+  --display 1320x2868 \
+  --dtb out/ace6/private/runtime.dtb \
+  --wifi-mac-file out/ace6/inputs/wifi-mac.txt
+```
+
+产物位于 `out/ace6/mac-build/ace6-k90-mu-*/`：
+
+- `boot.img`：96 MiB Android boot v4 镜像（含 AVB hash footer，可直接刷入 `boot_b`）。
+- `ram-verify.img`：用于 `fastboot boot` 内存验证的镜像。
+- `manifest.json`：记录所有组件 SHA-256、`ios_cmdline` 与内置原厂高通驱动列表。
+
+## 4. 刷入 `boot_b` 与活机调试
+
+### 4.1 校验与刷入
+
+```sh
+IMG=out/ace6/mac-build/ace6-k90-mu-<id>/boot.img
+SHA=$(shasum -a 256 "$IMG" | awk '{print $1}')
+
+python3 tools/ace6/mac/local/k90_flash_slot_b.py preflight --image "$IMG"
+python3 tools/ace6/mac/local/k90_flash_slot_b.py flash-activate \
+  --boot-image "$IMG" --sha256 "$SHA" --confirm-flash-boot-b
+```
+
+刷入完成后手机会停在 B 槽 `xnuloader` 恢复态，执行 `fastboot -s xnuloader reboot` 即可冷启进入 iOS 26 桌面。
+
+### 4.2 活机日志与 `rsh.py` 调试
+
+B 槽 iOS 26 运行时，`xnuloader` USB 保持在线，可通过以下方式拉取内核/系统日志或在手机上执行命令：
+
+```sh
+# 拉取完整启动与运行日志
+fastboot -s xnuloader oem log
+fastboot -s xnuloader get_staged out/ace6/observations/boot.log
+
+# 在活机 iOS 上执行单条命令
+python3 tools/k90auto/rsh.py - /annibale/bin/camera_avtest
+python3 tools/k90auto/rsh.py - /annibale/bin/camera_test native-back
+
+# 推送临时诊断二进制到手机运行（注意顺序：先 oem push 再 stage）
+fastboot -s xnuloader oem push
+fastboot -s xnuloader stage /tmp/diag_bin
+python3 tools/k90auto/rsh.py - pull /private/var/tmp/diag_bin
+python3 tools/k90auto/rsh.py - chmod 755 /private/var/tmp/diag_bin
+python3 tools/k90auto/rsh.py - /private/var/tmp/diag_bin
+```
+
+## 5. 宿主单元测试
+
+无需连接手机即可验证 UFS GPT、写保护、loader 桥接与打包契约：
+
+```sh
+PYTHONPATH=tools/ace6:tools/ace6/mac/local python3 -m unittest \
+  tools/ace6/test_k90_ufs_write.py \
+  tools/ace6/test_k90_ufs_pipeline.py \
+  tools/ace6/test_k90_ufs_hc_ro.py \
+  tools/ace6/test_k90_ufs_bridge.py \
+  tools/ace6/test_k90_block_abi.py \
+  tools/ace6/test_k90_loader_study.py \
+  tools/ace6/test_ufs_gpt.py \
+  tools/ace6/test_ufs_write_guard.py \
+  tools/ace6/test_gpt_inspect.py
+```
+
+## 6. 生成跨平台 Release 包
+
+完成内核、辅助卷与 Mu-Silicium UEFI 构建并验收后，可在 macOS 上调用 `tools/release/build-release.py` 生成面向 Windows、macOS 与 Linux 用户的通用 Release 包（自动剔除所有 Apple IPSW 与一加专有固件，仅保留开源代码、预编译 `SILICIUM_UEFI.fd`、`boot-shim.bin`、`kernel.bin`、`flashboot.apfs` 及配方文件 `local-files.plist`）：
+
+```sh
+python3 tools/release/build-release.py v0.1.0 \
+  --mu-dir out/ace6/mac-build/ace6-k90-mu-<id> \
+  --root-dir out/ace6/mac-build/ios-volumes-align-<id>/root \
+  --ipsw-dir out/ace6/inputs/ios26-23G90 \
+  -o out/release
+```
+
+产物为 `out/release/hackios-ace6-v0.1.0.tar.gz` 与同名 `.sha256`。打包前脚本会自动校验 `boot-shim.bin` 的纯 Python 修补往返一致性，并扫描禁止包含本机家目录路径或 SSH 密钥。用户解包后可按[体验说明](user-guide.md)在 Windows / macOS / Linux 上使用 `tools/release/assemble.py` 完成本机固件合成与刷机。

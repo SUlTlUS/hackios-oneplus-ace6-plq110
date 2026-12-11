@@ -1,0 +1,4 @@
+# In the pinned HakiOS common checkout: devices/manifest.conf
+device ace6
+	repository  https://github.com/iidamie/hakios-device-ace6.git
+	revision    REPLACE_WITH_DEVICE_COMMIT

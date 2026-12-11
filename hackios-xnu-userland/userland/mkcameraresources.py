@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Stage iOS's CMCapture.framework/V57 with the camera features that need an iPhone's ISP or ANE turned off.
+
+init.c mounts the result in place of iOS's V57 directory. This phone's capture service gives processed
+frames only, and the capture graph or photo coordinator fails when the resources claim one of these:
+- SmartStyleRenderingSupported, SemanticRenderingSupported: CMCapture asks the capture stream's Metadata
+  output for semantic masks, which the ISP of an iPhone makes.
+- softISPSupported (the device's), ConfigureForSoftISPSupport (a format's): the source node gets a still
+  image sensor raw output (the stream's StillImageRaw) for the software ISP of the photo pipeline, which
+  takes compressed Bayer frames the stream does not have.
+- SWFRSupported, SWFRVersion, DigitalFlashSupported, DigitalFlashRawNightModeSupported,
+  ConfigureForDigitalFlashSupport: PhotonicEngine initializes CMISoftwareFlashRenderingProcessorV2 for
+  synthetic ISP flash tone transfer; hardware LED flash via /dev/annibale-torch remains enabled.
+- VideoSTFSupported, VideoSTFMetadataEnabled, VideoSTFMetadataSupported: STFTemporalStabilization
+  requires Apple's Cinematic Video 64-slice 3D LUT argument-buffer pipeline.
+- stillImageDepthDataType, SupportedDepthDataFormats, DepthDataFormats, DepthCompanionFormat,
+  ConfigureForDepthDataDelivery, ZeroShutterLagWithDepthSupported, PortraitAutoSuggestSupported,
+  StudioLightingSupported, StudioAndContourPreviewRenderingSupported, StagePreviewRenderingSupported:
+  Front Ultra Wide claims ANE monocular depth and Portrait Lighting without E5 segmentation networks,
+  making BWVideoDepthConfiguration return nil and BWGraph raise on a nil BWVideoDepthNode.
+- ZeroShutterLagSupported, IrisSupported, IrisVideoStabilizationSupported: ZSL time-machine waits on
+  ISP motion metadata and Live Photo preroll waits on BWIrisStagingNode before firing the still shutter.
+- smartCameraSupported, LensSmudgeDetectionSupported, geometricDistortionCorrection,
+  geometricDistortionCorrectionForSmartCropEnabled, IntelligentDistortionCorrectionSupported:
+  SmartCamera, SmudgeNet, and PhotonicEngine IDC (0->15) load H18-only E5 bundles
+  (smartcam_5_2_0, smudgenet-v1, personsemantics-preview-lowfps) through BWE5InferenceProvider,
+  failing at m:263 (-31710) and cascading to -16808 without an Apple H18 ANE.
+"""
+
+import argparse
+from pathlib import Path
+import plistlib
+import shutil
+
+ISP_FEATURES = (
+    "SmartStyleRenderingSupported", "SemanticRenderingSupported",
+    "softISPSupported", "ConfigureForSoftISPSupport",
+    "SWFRSupported", "DigitalFlashSupported", "DigitalFlashRawNightModeSupported",
+    "ConfigureForDigitalFlashSupport",
+    "DeepFusionSupported", "DeferredPhotoProcessingSupported",
+    "LearnedFusionSupported", "LearnedNRSupported", "LearnedHRNRSupported",
+    "StillImageGGMSupported", "SISSupported", "SushiRawSupported",
+    "VideoSTFSupported", "VideoSTFMetadataEnabled", "VideoSTFMetadataSupported",
+    "ConfigureForDepthDataDelivery", "ZeroShutterLagWithDepthSupported",
+    "PortraitAutoSuggestSupported", "PortraitAutoSuggestEnabled",
+    "BackgroundBlurSupported", "BackgroundReplacementSupported", "ReactionEffectsSupported",
+    "StudioLightingSupported",
+    "StudioAndContourPreviewRenderingSupported", "StagePreviewRenderingSupported",
+    "ZeroShutterLagSupported", "IrisSupported", "IrisVideoStabilizationSupported",
+    "smartCameraSupported", "LensSmudgeDetectionSupported",
+    "geometricDistortionCorrection", "geometricDistortionCorrectionForSmartCropEnabled",
+    "IntelligentDistortionCorrectionSupported",
+)
+OMITTED_KEYS = (
+    "stillImageDepthDataType", "SupportedDepthDataFormats",
+    "DepthDataFormats", "DepthCompanionFormat", "DepthDataDeliveryConfigurations",
+    "MonocularStreamingDepth", "PortraitAutoSuggest",
+    "PortraitSceneMonitoringParameters", "PortraitSceneMonitoringParametersByZoomFactor",
+    "PersonSemantics", "SWFRVersion",
+    "ColorConstancyVersion", "ColourConstancyParameters",
+    "SmartStyleRenderingVersion", "SemanticRenderingVersion",
+    "SemanticDevelopmentVersion", "SubjectRelightingPreviewVersion",
+    "SupportedSemanticSegmentationMatteURNs",
+)
+
+
+def without_isp_features(value):
+    if isinstance(value, dict):
+        return {
+            k: (False if k in ISP_FEATURES else without_isp_features(v))
+            for k, v in value.items()
+            if k not in OMITTED_KEYS
+        }
+    if isinstance(value, list):
+        return [without_isp_features(v) for v in value]
+    return value
+
+
+def stage(source, output):
+    if output.exists():
+        shutil.rmtree(output)
+    output.mkdir(parents=True, mode=0o755)
+    for path in sorted(source.iterdir()):
+        data = path.read_bytes()
+        if path.suffix == ".plist":
+            value = plistlib.loads(data)
+            wanted = without_isp_features(value)
+            if wanted != value:
+                # sorted keys, as every property list of the root image: tools/release/localfiles.py
+                # makes this file again from iOS's and has to arrive at the same bytes
+                data = plistlib.dumps(wanted, fmt=plistlib.FMT_BINARY)
+        target = output / path.name
+        target.write_bytes(data)
+        target.chmod(0o644)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="iOS's CMCapture.framework/V57")
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    try:
+        stage(args.source, args.output)
+    except (OSError, plistlib.InvalidFileException) as error:
+        parser.exit(1, f"mkcameraresources.py: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

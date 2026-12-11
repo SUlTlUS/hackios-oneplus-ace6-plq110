@@ -1,0 +1,150 @@
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2761,7 +2761,12 @@
+ void
+ wfe_timeout_init(void)
+ {
++#if defined(PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC)
++	/* Leave the firmware event stream and local event state untouched. */
++	(void)_enable_timebase_event_stream;
++#else
+ 	_enable_timebase_event_stream(arm64_eventi);
++#endif
+ }
+ 
+ /**
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -417,11 +417,91 @@
+ }
+ 
+ 
++#if defined(PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC)
++#if !defined(__arm64__) || !defined(ANNIBALE_ARM64E_USERLAND)
++#error "The PLQ110 clock-return diagnostic requires its dedicated arm64 port build."
++#endif
++
++struct plq110_clock_geometry {
++	uint32_t line, ways, sets, bytes;
++};
++static uint64_t plq110_clock_saved_csselr;
++static uint32_t plq110_clock_csselr_live;
++
++void plq110_clock_restore_selector(void);
++
++__attribute__((noinline)) void
++plq110_clock_restore_selector(void)
++{
++	if (__atomic_load_n(&plq110_clock_csselr_live, __ATOMIC_ACQUIRE)) {
++		__builtin_arm_wsr64("CSSELR_EL1", plq110_clock_saved_csselr);
++		__asm__ volatile ("isb" ::: "memory");
++		__atomic_store_n(&plq110_clock_csselr_live, 0, __ATOMIC_RELEASE);
++	}
++}
++
++/* Only the boot CPU enters this path. The return path also restores a live selection. */
++static __attribute__((noinline)) int
++plq110_clock_geometry(unsigned selector, struct plq110_clock_geometry *g)
++{
++	uint64_t ccidx = (__builtin_arm_rsr64("ID_AA64MMFR2_EL1") >> 20) & 15;
++	if (ccidx > 1) {
++		return 0;
++	}
++	plq110_clock_saved_csselr = __builtin_arm_rsr64("CSSELR_EL1");
++	__atomic_store_n(&plq110_clock_csselr_live, 1, __ATOMIC_RELEASE);
++	__asm__ volatile ("msr CSSELR_EL1, %0\n isb" :: "r"((uint64_t)selector) : "memory");
++	uint64_t raw = __builtin_arm_rsr64("CCSIDR_EL1");
++	plq110_clock_restore_selector();
++	g->line = 16U << (raw & 7);
++	g->ways = 1 + ((raw >> 3) & (ccidx ? 0x1fffff : 0x3ff));
++	g->sets = 1 + (ccidx ? ((raw >> 32) & 0xffffff) : ((raw >> 13) & 0x7fff));
++	uint64_t count = (uint64_t)g->line * g->ways * g->sets;
++	if (count > 0xffffffffULL) {
++		return 0;
++	}
++	g->bytes = (uint32_t)count;
++	return 1;
++}
++
++static void
++plq110_clock_cache_info(cache_info_t *info, uint32_t clidr)
++{
++	unsigned l1 = clidr & 7, l2 = (clidr >> 3) & 7, l3 = (clidr >> 6) & 7;
++	struct plq110_clock_geometry d, i, outer;
++	if ((l1 != 3 && l1 != 4) || !plq110_clock_geometry(0, &d) ||
++	    (l1 == 3 && !plq110_clock_geometry(1, &i))) {
++		panic("plq110 diagnostic: unsupported L1 cache geometry");
++	}
++	info->c_unified = l1 == 4;
++	info->c_type = CACHE_UNKNOWN;
++	info->c_dsize = d.bytes;
++	info->c_isize = l1 == 4 ? d.bytes : i.bytes;
++	info->c_linesz = d.line;
++	info->c_assoc = d.ways;
++	info->c_inner_cache_size = d.bytes;
++	if (l3 == 4 || l2 == 2 || l2 == 4) {
++		if (!plq110_clock_geometry(l3 == 4 ? 4 : 2, &outer)) {
++			panic("plq110 diagnostic: unsupported outer cache geometry");
++		}
++		info->c_l2size = outer.bytes;
++		info->c_linesz = outer.line;
++		info->c_assoc = outer.ways;
++		vm_cache_geometry_colors = ((uint64_t)outer.sets * outer.line) / PAGE_SIZE;
++	} else {
++		info->c_l2size = 0;
++	}
++	info->c_bulksize_op = info->c_l2size;
++}
++#endif /* PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC */
++
+ void
+ do_cacheid(void)
+ {
+ 	arm_cache_clidr_info_t arm_cache_clidr_info;
++#if !defined(PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC)
+ 	arm_cache_ccsidr_info_t arm_cache_ccsidr_info;
++#endif
+ 
+ 	/*
+ 	 * We only need to parse cache geometry parameters once per cluster type.
+@@ -447,6 +527,9 @@
+ 		cpuid_cache_info_boot_cpu = cpuid_cache_info_p;
+ 	}
+ 
++#if defined(PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC)
++	plq110_clock_cache_info(cpuid_cache_info_p, arm_cache_clidr_info.value);
++#else
+ 	/* Select L1 data/unified cache */
+ 
+ 	machine_write_csselr(CSSELR_L1, CSSELR_DATA_UNIFIED);
+@@ -531,6 +614,8 @@
+ 		cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * c_linesz * c_assoc;
+ 	}
+ 
++#endif /* PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC */
++
+ 	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {
+ 		cpuid_cache_info_p->c_valid = true;
+ 	} else {
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -50,6 +50,9 @@
+ 
+ #if defined(GENERIC_GIC_V3_IRQ)
+ extern void gic_v3_irq_quiesce(void);
++#if defined(PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC)
++extern void plq110_clock_restore_selector(void);
++#endif
+ extern void gic_v3_irq_cpu_shutdown(void);
+ #endif
+ 
+@@ -672,6 +675,9 @@
+ 		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
+ 		__asm__ volatile ("isb" ::: "memory");
+ 	}
++#if defined(PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC)
++	plq110_clock_restore_selector();
++#endif
+ 	gic_v3_irq_quiesce();
+ 	/*
+ 	 * With a core of its own (bootcpu=) the kernel does not go back into the loader's code on

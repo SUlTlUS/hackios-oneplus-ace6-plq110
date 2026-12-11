@@ -1,0 +1,19 @@
+diff --git a/xnu/files/bsd/dev/annibale/annibale_input.c b/xnu/files/bsd/dev/annibale/annibale_input.c
+--- a/xnu/files/bsd/dev/annibale/annibale_input.c
++++ b/xnu/files/bsd/dev/annibale/annibale_input.c
+@@ -166,6 +166,15 @@ platform_is_annibale(void)
+ 	const void *property;
+ 	unsigned int size;
+ 
++	/* SM8750 boards share the GIC. The loader's /arm-io device_type
++	 * identifies the physical board independently of the iOS identity. */
++	static const char board[] = "annibale";
++	if (SecureDTLookupEntry(NULL, "/arm-io", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, "device_type", &property, &size) != kSuccess ||
++	    size != sizeof(board) || memcmp(property, board, sizeof(board)) != 0) {
++		return false;
++	}
++
+ 	if (SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
+ 	    SecureDTGetProperty(entry, "reg", &property, &size) != kSuccess || size != 4 * sizeof(uint64_t)) {
+ 		return false;

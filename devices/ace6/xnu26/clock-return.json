@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "scope": "PLQ110 boot CPU clock and cache host diagnostic",
+  "define": "PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC",
+  "device_boot_authorized": false,
+  "patch_sha256": "3c6b864d3c07fb2e0b31da26c0c00a5c5a466bdbb0c9184fcea34ef332169ca4",
+  "reference_sha256": "91eabd953488ccf174c4e640b05163e6af8b52eb0c16ed71d1a805b476e24c18",
+  "files": {
+    "osfmk/arm/cpuid.c": ["3d8bb4b39a6cbf8cf28a4f4b1f7301e07c4138a8f8477aac241f053e7df993cc", "a4df18fb209b4bcec2eabcbbb6f7dc96958e3325b92a674d3f262fec130b905b"],
+    "osfmk/arm64/machine_routines.c": ["53441cc25e3023ca865e36d7317d9f819a8c1c6f56ad7155bb94d9bf7f08e5d9", "effcd2885f832bbe6ae60b6514c318b69ef359e10e4f587946d8f9cc893d94b4"],
+    "osfmk/arm64/loader_return.c": ["d910e88d8c6a1726363bcf58f8e44501917fca90942cef4fc28f878ca6be640d", "0d678653354dacdf39072dcf5444e48bb27fa7c180512fe71da3c37649fe2034"]
+  }
+}

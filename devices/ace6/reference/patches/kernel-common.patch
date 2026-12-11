@@ -1,0 +1,1795 @@
+diff --git a/drivers/input/hakios.input.c b/drivers/input/hakios.input.c
+index 8452a55..bafa5a3 100644
+--- a/drivers/input/hakios.input.c
++++ b/drivers/input/hakios.input.c
+@@ -26,6 +26,18 @@
+ static uint32_t touch_lat = 2;          /* 2: not yet looked up */
+ 
+ extern void loader_log_line(const char *line);
++#ifdef HAKIOS_ACE6_GPU_NATIVE_CLIENT
++extern int hakios_ace6_gpu_client_prepare_return(void);
++#endif
++#ifdef HAKIOS_ACE6_GPU_CLOCK
++extern int hakios_ace6_gpu_clock_prepare_return(void);
++#endif
++#ifdef HAKIOS_ACE6_GPU_RPMH
++extern int hakios_ace6_gpu_rpmh_prepare_return(void);
++#endif
++#ifdef HAKIOS_ACE6_GPU_IRQ
++extern int hakios_ace6_gpu_irq_can_return(void);
++#endif
+ 
+ /*
+  * A "tl:" line, for the kernel's drivers: into the loader's log as it is written -- the kernel's own
+@@ -77,8 +89,48 @@ static uint32_t fingers_down;           /* one bit for each finger a driver says
+ static void
+ exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
++#ifdef HAKIOS_ACE6_USB
++	if (!hakios_ace6_adsp_can_return()) {
++		printf("ace6: loader return blocked until main ADSP shutdown; use hardware reset\n");
++		return;
++	}
++#endif
+ 	printf("\n--- %d fingers held on the screen for %d ms: back to the loader ---\n", EXIT_FINGERS, EXIT_HOLD_MS);
+ 	hakios_adreno_stop();
++#ifdef HAKIOS_ACE6_GPU_NATIVE_CLIENT
++	if (!hakios_ace6_gpu_client_prepare_return()) {
++		printf("ace6: loader return blocked until native client worker exits\n");
++		return;
++	}
++#endif
++#ifdef HAKIOS_ACE6_GPU_CLOCK
++	if (!hakios_ace6_gpu_clock_prepare_return()) {
++		printf("ace6: loader return blocked until GPU GCC vote lease is released\n");
++		return;
++	}
++#endif
++#ifdef HAKIOS_ACE6_GPU_RPMH
++	if (!hakios_ace6_gpu_rpmh_prepare_return()) {
++		printf("ace6: loader return blocked until GPU RPMh ownership is released\n");
++		return;
++	}
++#endif
++#ifdef HAKIOS_ACE6_GPU_IRQ
++	if (!hakios_ace6_gpu_irq_can_return()) {
++		printf("ace6: loader return blocked until GPU SPI ownership is released\n");
++		return;
++	}
++#endif
++#ifdef HAKIOS_ACE6_USB
++	hakios_ace6_usb_stop();
++	if (!hakios_ace6_adsp_can_return()) return;
++#endif
++#ifdef HAKIOS_ACE6_BUTTONS
++	hakios_ace6_buttons_stop();
++#endif
++#ifdef HAKIOS_ACE6_S3910
++	hakios_ace6_s3910_stop();
++#endif
+ 	loader_return();
+ }
+ 
+@@ -281,6 +333,15 @@ hakios_input_init(void)
+ 		printf("hakios-touch: cannot create the device\n");
+ 	}
+ 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
++#ifdef HAKIOS_ACE6_S3910
++	hakios_ace6_s3910_init();
++#endif
++#ifdef HAKIOS_ACE6_BUTTONS
++	hakios_ace6_buttons_init();
++#endif
++#ifdef HAKIOS_ACE6_USB
++	hakios_ace6_usb_init();
++#endif
+ 	hakios_cpufreq_init();
+ 	hakios_virtio_input_init();
+ 	hakios_goodix_init();
+diff --git a/tools/ca-metallib.py b/tools/ca-metallib.py
+index 2771eaa..aece916 100755
+--- a/tools/ca-metallib.py
++++ b/tools/ca-metallib.py
+@@ -14,8 +14,8 @@ ca_metallib=/redwood/share/<OUTDIR's name>/QuartzCore-default.metallib (userland
+ 
+ Off a Mac (Windows, WSL, Linux): CA_QC_METALLIB=FILE names the later CoreAnimation's library to take the air64 slice
+ from -- a copy of a Mac's QuartzCore.framework/Versions/A/Resources/default.metallib, or iPadOS/iOS 17's
+-QuartzCore.framework/default.metallib out of its IPSW (7z x the root filesystem's dmg), both universal with an air64
+-slice. Without it, the Mac's own path above.
++QuartzCore.framework/default.metallib out of its IPSW (7z x the root filesystem's dmg). The input can be a universal
++library with an air64 slice or a standalone MTLB. Without it, the Mac's own path above.
+ """
+ import os
+ import struct
+@@ -30,13 +30,25 @@ AIR64 = 0x01000017
+ 
+ def air64_slice(path):
+     with open(path, 'rb') as f:
+-        magic, n = struct.unpack('>II', f.read(8))
+-        assert magic == 0xcafebabe, '%s: not a universal file' % path
++        header = f.read(8)
++        if header[:4] == b'MTLB':
++            return header + f.read()
++        if len(header) != 8:
++            raise SystemExit('%s: truncated library' % path)
++        magic, n = struct.unpack('>II', header)
++        end = os.fstat(f.fileno()).st_size
++        if magic != 0xcafebabe or n > (end - 8) // 20:
++            raise SystemExit('%s: invalid universal library' % path)
+         for _ in range(n):
+             cputype, _sub, off, size, _align = struct.unpack('>iiIII', f.read(20))
+             if cputype == AIR64:
++                if off < 8 + n * 20 or end - off < size or size < 0x58:
++                    raise SystemExit('%s: invalid air64 slice bounds' % path)
+                 f.seek(off)
+-                return f.read(size)
++                library = f.read(size)
++                if library[:4] != b'MTLB':
++                    raise SystemExit('%s: air64 slice is not an MTLB' % path)
++                return library
+     raise SystemExit('%s: no air64 slice' % path)
+ 
+ 
+@@ -62,7 +74,11 @@ def main():
+     mac = os.path.join(out, '.air64.metallib')
+     open(mac, 'wb').write(air64_slice(MAC_QC))
+     lib = merge_metallib.read(mac)
+-    lib['funcs'] = [variants[n][0] if (n := dict(f['tags'])[b'NAME']) in variants else f for f in lib['funcs']]
++    names = {dict(f['tags'])[b'NAME'] for f in lib['funcs']}
++    # Keep the runtime's non-uber functions even when the donor uses newer
++    # names for its fixed shaders. Add any older fixed shaders it lacks.
++    lib['funcs'] = ([variants[n][0] if (n := dict(f['tags'])[b'NAME']) in variants else f for f in lib['funcs']] +
++                    [f for n, (f, _) in variants.items() if n not in names])
+     lib['head'] = next(iter(variants.values()))[1]
+     merge_metallib.write([lib], os.path.join(out, 'QuartzCore-default.metallib'))
+     os.remove(tmp)
+diff --git a/userland/src/inject.c b/userland/src/inject.c
+index 217e8fa..a154cef 100644
+--- a/userland/src/inject.c
++++ b/userland/src/inject.c
+@@ -1099,18 +1099,22 @@ static id
+ metallib_answer(id self, id name, id extension, id found)
+ {
+ 	const char *ext = extension != NULL ? utf8(extension) : "";
++	const char *bundle;
+ 
+ 	if (strstr(ext, "metallib") == NULL && strstr(ext, "pipelinelib") == NULL) {
+ 		return found;
+ 	}
++	bundle = utf8(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("bundlePath")));
+ 	if (lookups_said++ < 40) {
+ 		id path = found != NULL ? ((id (*)(id, SEL))objc_msgSend)(found, sel_registerName("path")) : NULL;
+ 
+ 		say("hakios: %s asks bundle %s for %s.%s: %s\n", getprogname(),
+-		    utf8(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("bundlePath"))), utf8(name), ext,
++		    bundle, utf8(name), ext,
+ 		    found != NULL ? utf8(path) : "nothing");
+ 	}
+-	if (found == NULL && ca_metallib != NULL && name != NULL && strcmp(utf8(name), "default") == 0 &&
++	if (found == NULL && ca_metallib != NULL && bundle != NULL &&
++	    strcmp(bundle, "/System/Library/Frameworks/QuartzCore.framework") == 0 &&
++	    name != NULL && strcmp(utf8(name), "default") == 0 &&
+ 	    strcmp(ext, "metallib") == 0) {
+ 		id text = ((id (*)(Class, SEL, const char *))objc_msgSend)(objc_getClass("NSString"),
+ 		    sel_registerName("stringWithUTF8String:"), ca_metallib);
+diff --git a/xnu/files/bsd/sys/hakios.input.h b/xnu/files/bsd/sys/hakios.input.h
+index bfb7d63..d4683f5 100644
+--- a/xnu/files/bsd/sys/hakios.input.h
++++ b/xnu/files/bsd/sys/hakios.input.h
+@@ -39,6 +39,16 @@ struct hakios_touch {
+ /* For drivers; not from interrupt context. */
+ void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
+ void hakios_input_init(void);
++void hakios_ace6_s3910_init(void);     /* device-owned Ace6 input driver */
++void hakios_ace6_s3910_stop(void);
++void hakios_ace6_s3910_quiesce(void);
++void hakios_ace6_buttons_init(void);
++void hakios_ace6_buttons_stop(void);
++void hakios_ace6_buttons_quiesce(void);
++void hakios_ace6_usb_init(void);
++void hakios_ace6_usb_stop(void);
++void hakios_ace6_usb_quiesce(void);
++int hakios_ace6_adsp_can_return(void);
+ void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
+ void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
+ void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
+diff --git a/xnu/files/iokit/Kernel/GenericARMPE.cpp b/xnu/files/iokit/Kernel/GenericARMPE.cpp
+index 8af42ca..ca2cf10 100644
+--- a/xnu/files/iokit/Kernel/GenericARMPE.cpp
++++ b/xnu/files/iokit/Kernel/GenericARMPE.cpp
+@@ -32,7 +32,32 @@ void psci_smp_init(void);
+ kern_return_t psci_smp_start_cpu(int cpu);
+ void psci_smp_cpu_running(void);
+ void psci_smp_cpu_off(void) __dead2;
++void psci_smp_diagnostic(void);
+ void gic_v3_irq_signal(uint32_t phys_id);
++#ifdef HAKIOS_ACE6_GPU_INPUTS
++void hakios_ace6_gpu_inputs_init(void);
++#endif
++#ifdef HAKIOS_ACE6_GPU_NATIVE_MEMORY
++void hakios_ace6_gpu_native_memory_init(void);
++#endif
++#ifdef HAKIOS_ACE6_GPU_IRQ
++void hakios_ace6_gpu_irq_init(void);
++#endif
++#ifdef HAKIOS_ACE6_GPU_S0
++void hakios_ace6_gpu_s0_init(void);
++#endif
++#ifdef HAKIOS_ACE6_GPU_RPMH
++void hakios_ace6_gpu_rpmh_init(void);
++#endif
++#ifdef HAKIOS_ACE6_GPU_POWER_SURVEY
++void hakios_ace6_gpu_power_survey_init(void);
++#endif
++#ifdef HAKIOS_ACE6_GPU_CLOCK
++void hakios_ace6_gpu_clock_init(void);
++#endif
++#ifdef HAKIOS_ACE6_GPU_NATIVE_CLIENT
++int hakios_ace6_gpu_client_bootstrap(void);
++#endif
+ }
+ 
+ /*
+@@ -292,6 +317,9 @@ GenericARMPE::start(IOService * provider)
+ 		}
+ 		if (count > 1) {
+ 			IOLog("GenericARMPE: %u of %u processors are running\n", processor_avail_count, count);
++			uint32_t diagnostic = 0;
++			if (PE_parse_boot_argn("ace6_smp_probe", &diagnostic, sizeof(diagnostic)) && diagnostic == 1)
++				psci_smp_diagnostic();
+ 		}
+ 	}
+ 
+@@ -303,6 +331,31 @@ GenericARMPE::start(IOService * provider)
+ 	MiniIOMobileFramebufferStart(this);
+ 	MiniAppleKeyStoreStart();
+ 	MiniIONetworkStackStart();
++#ifdef HAKIOS_ACE6_GPU_INPUTS
++	hakios_ace6_gpu_inputs_init();
++#endif
++#ifdef HAKIOS_ACE6_GPU_NATIVE_MEMORY
++	hakios_ace6_gpu_native_memory_init();
++#endif
++#ifdef HAKIOS_ACE6_GPU_IRQ
++	hakios_ace6_gpu_irq_init();
++#endif
++#ifdef HAKIOS_ACE6_GPU_S0
++	hakios_ace6_gpu_s0_init();
++#endif
++#ifdef HAKIOS_ACE6_GPU_RPMH
++	hakios_ace6_gpu_rpmh_init();
++#endif
++#ifdef HAKIOS_ACE6_GPU_POWER_SURVEY
++	hakios_ace6_gpu_power_survey_init();
++#endif
++#ifdef HAKIOS_ACE6_GPU_CLOCK
++#ifdef HAKIOS_ACE6_GPU_NATIVE_CLIENT
++	if (!hakios_ace6_gpu_client_bootstrap()) hakios_ace6_gpu_clock_init();
++#else
++	hakios_ace6_gpu_clock_init();
++#endif
++#endif
+ 	return true;
+ }
+ 
+diff --git a/xnu/files/osfmk/arm64/gic_v3_irq.c b/xnu/files/osfmk/arm64/gic_v3_irq.c
+index 63ffd4b..0b04469 100644
+--- a/xnu/files/osfmk/arm64/gic_v3_irq.c
++++ b/xnu/files/osfmk/arm64/gic_v3_irq.c
+@@ -28,6 +28,8 @@
+ #include <kern/debug.h>
+ #include <kern/simple_lock.h>
+ #include <os/atomic_private.h>
++#include <arm64/gic_v3_topology.h>
++#include <arm64/gic_v3_spi_state.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/cpu_internal.h>
+ #include <arm/machine_cpu.h>
+@@ -42,15 +44,19 @@
+ #if defined(GENERIC_GIC_V3_IRQ)
+ 
+ #define GICD_CTLR               0x0000
++#define GICD_TYPER              0x0004
+ #define GICD_CTLR_ENABLE_G1NS   (1u << 1)
+ #define GICD_CTLR_ARE_NS        (1u << 4)
+ #define GICD_CTLR_RWP           (1u << 31)
+ #define GICD_IGROUPR(n)         (0x0080 + 4 * (n))
+ #define GICD_ISENABLER(n)       (0x0100 + 4 * (n))
+ #define GICD_ICENABLER(n)       (0x0180 + 4 * (n))
++#define GICD_ISPENDR(n)         (0x0200 + 4 * (n))
+ #define GICD_ICPENDR(n)         (0x0280 + 4 * (n))
+ #define GICD_ICACTIVER(n)       (0x0380 + 4 * (n))
++#define GICD_ISACTIVER(n)       (0x0300 + 4 * (n))
+ #define GICD_IPRIORITYR(n)      (0x0400 + (n))
++#define GICD_ITARGETSR(n)       (0x0800 + (n))
+ #define GICD_ICFGR(n)           (0x0c00 + 4 * (n))
+ #define GICD_IGRPMODR(n)        (0x0d00 + 4 * (n))
+ #define GICD_IROUTER(n)         (0x6000 + 8 * (n))
+@@ -80,7 +86,9 @@
+ 
+ static vm_offset_t gicd_base, gicr_base;
+ static vm_size_t   gicr_size;
++static uint64_t    gicr_stride;
+ static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor frame */
++static uint64_t gic_timer_count[MAX_CPUS], gic_signal_count[MAX_CPUS];
+ 
+ /*
+  * Acknowledged, not yet EOI'd; 0: none. The signal between processors is interrupt 0 and reads
+@@ -116,6 +124,13 @@ void gic_v3_spi_mask(uint32_t intid);
+ void gic_v3_spi_unmask(uint32_t intid);
+ void gic_v3_spi_detach(uint32_t intid);
+ uint64_t gic_v3_spi_count(uint32_t intid);
++kern_return_t gic_v3_spi_snapshot(uint32_t, struct gic_v3_spi_state *);
++kern_return_t gic_v3_spi_install_masked(uint32_t, bool, void (*)(void *, uint32_t), void *, uint32_t *);
++kern_return_t gic_v3_spi_set_enabled_checked(uint32_t, bool);
++kern_return_t gic_v3_spi_remove_checked(uint32_t);
++kern_return_t gic_v3_spi_restore(const struct gic_v3_spi_state *);
++kern_return_t gic_v3_spi_diagnostic_pend(uint32_t, uint64_t *);
++kern_return_t gic_v3_spi_platform_info(uint32_t, uint32_t *, uint32_t *, uint32_t *);
+ void gic_v3_irq_cpu_shutdown(void);
+ void gic_v3_irq_signal(uint32_t phys_id);
+ void gic_v3_irq_signal_stop(uint32_t phys_id);
+@@ -143,17 +158,19 @@ gic_mask(uint32_t intid)
+ }
+ 
+ /*
+- * A software-generated interrupt for the processor with that MPIDR (its two
+- * low affinity fields, as in the device tree's "reg").
+- * ICC_SGI1R_EL1: Aff1 in [23:16], the interrupt in [27:24], and in [15:0] a
++ * A software-generated interrupt for the processor with that MPIDR's three
++ * low affinity fields, as in the device tree's "reg".
++ * ICC_SGI1R_EL1: Aff2 in [39:32], Aff1 in [23:16], SGI in [27:24], and in [15:0] a
+  * bit for every Aff0 addressed -- which is why Aff0 has to be below 16.
+  */
+ static void
+ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
+ {
+-	uint64_t aff0 = phys_id & 0xff, aff1 = (phys_id >> 8) & 0xff;
+-
+-	__builtin_arm_wsr64("ICC_SGI1R_EL1", ((uint64_t)sgi << 24) | (aff1 << 16) | (1ULL << (aff0 & 15)));
++	uint64_t value;
++	if (!gic_v3_sgi_value(phys_id, sgi, &value)) panic("gic: unsupported SGI target 0x%x/%u", phys_id, sgi);
++	/* Publish the cpu signal/stop request before the other core can observe its SGI. */
++	__builtin_arm_dsb(DSB_ISHST);
++	__builtin_arm_wsr64("ICC_SGI1R_EL1", value);
+ 	__builtin_arm_isb(ISB_SY);
+ }
+ 
+@@ -180,7 +197,7 @@ gic_spi_handle(uint32_t intid)
+ 		if (os_atomic_load(&spi->intid, acquire) == intid) {
+ 			os_atomic_inc(&spi->busy, acquire);
+ 			if (os_atomic_load(&spi->intid, relaxed) == intid) {
+-				spi->count++;
++				os_atomic_inc(&spi->count, relaxed);
+ 				spi->handler(spi->context, intid);
+ 			}
+ 			os_atomic_dec(&spi->busy, release);
+@@ -247,9 +264,8 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
+ 	}
+ 	slot->handler = handler;
+ 	slot->context = context;
+-	slot->count = 0;
++	os_atomic_store(&slot->count, 0, relaxed);
+ 	os_atomic_store(&slot->intid, intid, release);
+-	simple_unlock(&gic_spi_lock);
+ 
+ 	gic_v3_spi_mask(intid);
+ 	gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));
+@@ -263,6 +279,7 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
+ 	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = (mpidr & 0xff00000000ull) | (mpidr & 0xffffff);
+ 	gic_distributor_settle();
+ 	gic_v3_spi_unmask(intid);
++	simple_unlock(&gic_spi_lock);
+ 	return KERN_SUCCESS;
+ }
+ 
+@@ -289,13 +306,157 @@ uint64_t
+ gic_v3_spi_count(uint32_t intid)
+ {
+ 	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+-		if (gic_spi[i].intid == intid) {
+-			return gic_spi[i].count;
++		if (os_atomic_load(&gic_spi[i].intid, acquire) == intid) {
++			return os_atomic_load(&gic_spi[i].count, relaxed);
+ 		}
+ 	}
+ 	return 0;
+ }
+ 
++/* Checked SPI operations for drivers with explicit return-to-firmware ownership.
++ * No allocation or logging; remove/restore are thread-context operations. */
++static bool
++gic_spi_valid(uint32_t intid)
++{
++	if (gicd_base == 0 || intid < 32 || intid >= 1020) return false;
++	uint32_t count = ((gic_read32(gicd_base + GICD_TYPER) & 31u) + 1u) * 32u;
++	return intid < count;
++}
++
++static kern_return_t
++gic_spi_wait_checked(void)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (unsigned i = 0; i < 200000; i++) {
++		if (!(gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP)) return KERN_SUCCESS;
++		__asm__ volatile("yield");
++	}
++	return KERN_OPERATION_TIMED_OUT;
++}
++
++kern_return_t
++gic_v3_spi_snapshot(uint32_t intid, struct gic_v3_spi_state *out)
++{
++	if (!out || !gic_spi_valid(intid)) return KERN_INVALID_ARGUMENT;
++	uint32_t word = intid / 32, bit = intid % 32;
++	*out = (struct gic_v3_spi_state){0}; out->intid = intid;
++	out->group = (gic_read32(gicd_base + GICD_IGROUPR(word)) >> bit) & 1u;
++	out->modifier = (gic_read32(gicd_base + GICD_IGRPMODR(word)) >> bit) & 1u;
++	out->enabled = (gic_read32(gicd_base + GICD_ISENABLER(word)) >> bit) & 1u;
++	out->pending = (gic_read32(gicd_base + GICD_ISPENDR(word)) >> bit) & 1u;
++	out->active = (gic_read32(gicd_base + GICD_ISACTIVER(word)) >> bit) & 1u;
++	out->config = (gic_read32(gicd_base + GICD_ICFGR(intid / 16)) >> (intid % 16 * 2)) & 3u;
++	out->priority = *(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid));
++	out->router = *(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid));
++	for (unsigned i = 0; i < GIC_SPI_MOST; i++)
++		if (os_atomic_load(&gic_spi[i].intid, acquire) == intid) out->owned = 1;
++	return KERN_SUCCESS;
++}
++
++kern_return_t
++gic_v3_spi_install_masked(uint32_t intid, bool edge, void (*handler)(void *, uint32_t), void *context, uint32_t *claimed)
++{
++	if (claimed) *claimed = 0;
++	if (!claimed || !handler || !gic_spi_valid(intid)) return KERN_INVALID_ARGUMENT;
++	struct gic_spi *slot = NULL;
++	simple_lock(&gic_spi_lock, LCK_GRP_NULL);
++	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
++		if (os_atomic_load(&gic_spi[i].intid, acquire) == intid) {simple_unlock(&gic_spi_lock);return KERN_NAME_EXISTS;}
++		if (!slot && !os_atomic_load(&gic_spi[i].intid, relaxed) && !os_atomic_load(&gic_spi[i].busy, acquire)) slot = &gic_spi[i];
++	}
++	if (!slot) {simple_unlock(&gic_spi_lock);return KERN_RESOURCE_SHORTAGE;}
++	slot->handler = handler;slot->context = context;os_atomic_store(&slot->count, 0, relaxed);
++	os_atomic_store(&slot->intid, intid, release);*claimed = 1;
++	gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
++	kern_return_t status = gic_spi_wait_checked();
++	if (status == KERN_SUCCESS) {
++		uint32_t word = intid / 32, bit = 1u << (intid % 32);
++		gic_write32(gicd_base + GICD_ICPENDR(word), bit);
++		gic_write32(gicd_base + GICD_IGROUPR(word), gic_read32(gicd_base + GICD_IGROUPR(word)) | bit);
++		gic_write32(gicd_base + GICD_IGRPMODR(word), gic_read32(gicd_base + GICD_IGRPMODR(word)) & ~bit);
++		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) = GIC_PRIORITY_DEFAULT;
++		unsigned shift = intid % 16 * 2;uint32_t config = gic_read32(gicd_base + GICD_ICFGR(intid / 16));
++		gic_write32(gicd_base + GICD_ICFGR(intid / 16), (config & ~(3u << shift)) | ((edge ? 2u : 0u) << shift));
++		uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
++		*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = (mpidr & 0xff00000000ull) | (mpidr & 0xffffff);
++		status = gic_spi_wait_checked();
++	}
++	simple_unlock(&gic_spi_lock);return status;
++}
++
++kern_return_t
++gic_v3_spi_set_enabled_checked(uint32_t intid, bool enabled)
++{
++	if (!gic_spi_valid(intid)) return KERN_INVALID_ARGUMENT;
++	bool owned = false;for (unsigned i = 0; i < GIC_SPI_MOST; i++)
++		if (os_atomic_load(&gic_spi[i].intid, acquire) == intid) owned = true;
++	if (!owned) return KERN_INVALID_ARGUMENT;
++	gic_write32(gicd_base + (enabled ? GICD_ISENABLER(intid / 32) : GICD_ICENABLER(intid / 32)), 1u << (intid % 32));
++	return gic_spi_wait_checked(); /* a handler may mask the line immediately after enable */
++}
++
++kern_return_t
++gic_v3_spi_remove_checked(uint32_t intid)
++{
++	kern_return_t status = gic_v3_spi_set_enabled_checked(intid, false);if (status != KERN_SUCCESS) return status;
++	struct gic_spi *slot = NULL;for (unsigned i = 0; i < GIC_SPI_MOST; i++)
++		if (os_atomic_load(&gic_spi[i].intid, acquire) == intid) slot = &gic_spi[i];
++	if (!slot) return KERN_INVALID_ARGUMENT;
++	for (unsigned n = 0; n < 200000; n++) {
++		if (!os_atomic_load(&slot->busy, acquire) && !(gic_read32(gicd_base + GICD_ISACTIVER(intid / 32)) & (1u << (intid % 32)))) {
++			simple_lock(&gic_spi_lock, LCK_GRP_NULL);os_atomic_store(&slot->intid, 0, release);simple_unlock(&gic_spi_lock);
++			gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));return gic_spi_wait_checked();
++		}
++		__asm__ volatile("yield");
++	}
++	return KERN_OPERATION_TIMED_OUT; /* retains the slot and callback ownership */
++}
++
++kern_return_t
++gic_v3_spi_restore(const struct gic_v3_spi_state *before)
++{
++	if (!before || !gic_spi_valid(before->intid) || before->active || before->owned) return KERN_INVALID_ARGUMENT;
++	uint32_t id = before->intid, word = id / 32, bit = 1u << (id % 32);
++	simple_lock(&gic_spi_lock, LCK_GRP_NULL);
++	for (unsigned i = 0; i < GIC_SPI_MOST; i++) if (os_atomic_load(&gic_spi[i].intid, acquire) == id) {simple_unlock(&gic_spi_lock);return KERN_NAME_EXISTS;}
++	gic_write32(gicd_base + GICD_ICENABLER(word), bit);kern_return_t status = gic_spi_wait_checked();
++	if (status == KERN_SUCCESS && (gic_read32(gicd_base + GICD_ISACTIVER(word)) & bit)) status = KERN_FAILURE;
++	if (status == KERN_SUCCESS) {
++		gic_write32(gicd_base + GICD_IGROUPR(word), (gic_read32(gicd_base + GICD_IGROUPR(word)) & ~bit) | (before->group ? bit : 0));
++		gic_write32(gicd_base + GICD_IGRPMODR(word), (gic_read32(gicd_base + GICD_IGRPMODR(word)) & ~bit) | (before->modifier ? bit : 0));
++		unsigned shift = id % 16 * 2;uint32_t config = gic_read32(gicd_base + GICD_ICFGR(id / 16));
++		gic_write32(gicd_base + GICD_ICFGR(id / 16), (config & ~(3u << shift)) | (before->config << shift));
++		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(id)) = (uint8_t)before->priority;
++		*(volatile uint64_t *)(gicd_base + GICD_IROUTER(id)) = before->router;
++		gic_write32(gicd_base + (before->pending ? GICD_ISPENDR(word) : GICD_ICPENDR(word)), bit);
++		if (before->enabled) gic_write32(gicd_base + GICD_ISENABLER(word), bit);
++		status = gic_spi_wait_checked();
++	}
++	simple_unlock(&gic_spi_lock);return status;
++}
++
++kern_return_t
++gic_v3_spi_diagnostic_pend(uint32_t intid, uint64_t *writer)
++{
++	if (!writer) return KERN_INVALID_ARGUMENT;
++	struct gic_v3_spi_state state;kern_return_t status = gic_v3_spi_snapshot(intid, &state);
++	if (status != KERN_SUCCESS) return status;
++	if (!state.owned || state.enabled || state.pending || state.active) return KERN_FAILURE;
++	simple_lock(&gic_spi_lock, LCK_GRP_NULL);
++	*writer = __builtin_arm_rsr64("MPIDR_EL1");
++	gic_write32(gicd_base + GICD_ISPENDR(intid / 32), 1u << (intid % 32));status = gic_spi_wait_checked();
++	simple_unlock(&gic_spi_lock);return status;
++}
++
++kern_return_t
++gic_v3_spi_platform_info(uint32_t intid, uint32_t *ctlr, uint32_t *typer, uint32_t *targets)
++{
++	if (!gic_spi_valid(intid) || !ctlr || !typer || !targets) return KERN_INVALID_ARGUMENT;
++	*ctlr = gic_read32(gicd_base + GICD_CTLR);*typer = gic_read32(gicd_base + GICD_TYPER);
++	*targets = *(volatile uint8_t *)(gicd_base + GICD_ITARGETSR(intid));
++	return KERN_SUCCESS;
++}
++
+ static void
+ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub, __unused int source)
+ {
+@@ -311,10 +472,12 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
+ 		gic_active_iar[cpu] = iar | GIC_IAR_TAKEN;
+ 
+ 		if (intid == GIC_INTID_VTIMER) {
++			os_atomic_inc(&gic_timer_count[cpu], relaxed);
+ 			/* same sequence as the FIQ path in sleh_fiq() */
+ 			getCpuDatap()->cpu_decrementer = -1; /* Large */
+ 			rtclock_intr(TRUE);
+ 		} else if (intid == GIC_SGI_SIGNAL) {
++			os_atomic_inc(&gic_signal_count[cpu], relaxed);
+ 			cpu_signal_handler();
+ 		} else if (intid == GIC_SGI_STOP) {
+ 			/* comes back only if nobody has in fact asked for that */
+@@ -334,6 +497,13 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
+ 	}
+ }
+ 
++void
++gic_v3_irq_counts(int cpu, uint64_t *timer, uint64_t *signal)
++{
++	*timer = cpu >= 0 && cpu < MAX_CPUS ? os_atomic_load(&gic_timer_count[cpu], relaxed) : 0;
++	*signal = cpu >= 0 && cpu < MAX_CPUS ? os_atomic_load(&gic_signal_count[cpu], relaxed) : 0;
++}
++
+ /*
+  * Leave the controller in a state another environment can take over from:
+  * finish any interrupt that this processor acknowledged but did not complete.
+@@ -399,7 +569,8 @@ gic_find_redistributor(void)
+ 	/* GICR_TYPER[63:32] packs Aff3.Aff2.Aff1.Aff0 */
+ 	uint32_t affinity = (uint32_t)(((mpidr >> 32) & 0xff) << 24 | (mpidr & 0xffffff));
+ 
+-	for (vm_offset_t frame = gicr_base; frame + GICR_FRAME_SIZE <= gicr_base + gicr_size; frame += GICR_FRAME_SIZE) {
++	for (vm_size_t offset = 0; offset <= gicr_size - GICR_FRAME_SIZE;) {
++		vm_offset_t frame = gicr_base + offset;
+ 		uint64_t typer = *(volatile uint64_t *)(frame + GICR_TYPER);
+ 
+ 		if ((uint32_t)(typer >> 32) == affinity) {
+@@ -408,6 +579,9 @@ gic_find_redistributor(void)
+ 		if (typer & GICR_TYPER_LAST) {
+ 			break;
+ 		}
++		uint64_t step = gicr_stride ? gicr_stride : ((typer & 2) ? 0x40000 : GICR_FRAME_SIZE);
++		if (step > gicr_size - offset) break;
++		offset += step;
+ 	}
+ 	panic("gic: no redistributor for MPIDR 0x%llx", mpidr);
+ }
+@@ -437,6 +611,12 @@ gic_v3_irq_cpu_init(void)
+ 		gicd_base = ml_io_map(soc_base + reg[0], reg[1]);
+ 		gicr_base = ml_io_map(soc_base + reg[2], reg[3]);
+ 		gicr_size = reg[3];
++		if (gicr_size < GICR_FRAME_SIZE) panic("gic: redistributor window too small");
++		if (SecureDTGetProperty(entry, "redistributor-stride", &prop, &prop_size) == kSuccess) {
++			if (prop_size != sizeof(uint64_t) || !gic_v3_stride_valid(*(const uint64_t *)prop, gicr_size))
++				panic("gic: invalid redistributor stride");
++			gicr_stride = *(const uint64_t *)prop;
++		}
+ 		if (gicd_base == 0 || gicr_base == 0) {
+ 			panic("gic: cannot map the distributor/redistributor");
+ 		}
+@@ -503,6 +683,8 @@ gic_v3_irq_cpu_init(void)
+ 	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
+ 	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
+ 	    (void *)gicd_base, cpu, (void *)gicr, GIC_INTID_VTIMER);
++	kprintf("gic: cpu %d MPIDR=0x%llx redistributor_offset=0x%llx stride=0x%llx\n", cpu,
++	    __builtin_arm_rsr64("MPIDR_EL1") & 0xffffffULL, (uint64_t)(gicr - gicr_base), gicr_stride);
+ }
+ 
+ #endif /* GENERIC_GIC_V3_IRQ */
+diff --git a/xnu/files/osfmk/arm64/loader_return.c b/xnu/files/osfmk/arm64/loader_return.c
+index 6711f87..84e6775 100644
+--- a/xnu/files/osfmk/arm64/loader_return.c
++++ b/xnu/files/osfmk/arm64/loader_return.c
+@@ -33,9 +33,13 @@
+  * recent part (a ring); room is left for what is appended on the way out (the kernel message
+  * buffer, a panic's text). loader_log_linearize() puts the pieces in order before returning.
+  */
+-#define LOADER_LOG_SIZE (1536 * 1024)
++#define LOADER_LOG_SIZE (7168 * 1024)
+ #define LOADER_LOG_HEAD (256 * 1024)
+-#define LOADER_LOG_RING (1024 * 1024)
++#define LOADER_LOG_RING (2 * 1024 * 1024)
++#define LOADER_MSGBUF_LIMIT (4096 * 1024)
++/* Keep the kernel log plus the loader's 32 KiB log and 8 KiB framing below the 7 MiB buffer and 8 MiB export limits. */
++_Static_assert(LOADER_LOG_HEAD + LOADER_LOG_RING + LOADER_MSGBUF_LIMIT +
++    256 * 1024 + 4096 + 32768 + 8192 < LOADER_LOG_SIZE, "return log export budget");
+ 
+ #if defined(GENERIC_GIC_V3_IRQ)
+ extern void gic_v3_irq_quiesce(void);
+@@ -75,6 +79,7 @@ static uint32_t loader_log_ring_at;      /* where the next character goes in the
+ static bool     loader_log_wrapped;
+ static bool     loader_log_linear;       /* the pieces have been put in order: only appending from now on */
+ static char     loader_log_scratch[LOADER_LOG_RING];
++static uint32_t loader_log_dropped;
+ 
+ /*
+  * Characters come from every processor, and from interrupt handlers on top of whatever was
+@@ -141,6 +146,8 @@ loader_log_put_locked(char c)
+ 	if (loader_log_linear || loader_log_len < LOADER_LOG_HEAD) {
+ 		if (loader_log_len < LOADER_LOG_SIZE) {
+ 			loader_log[loader_log_len++] = c;
++		} else {
++			loader_log_dropped++;
+ 		}
+ 	} else {
+ 		loader_log[LOADER_LOG_HEAD + loader_log_ring_at] = c;
+@@ -158,7 +165,7 @@ loader_log_put_locked(char c)
+ static void
+ loader_log_linearize(void)
+ {
+-	static const char note[] = "\n\n[... the log between the first 256 KB and the last 1 MB was dropped ...]\n\n";
++	static const char note[] = "\n\n[... the log between the first 256 KB and the last 2 MB was dropped ...]\n\n";
+ 	uint32_t older = LOADER_LOG_RING - loader_log_ring_at, n = LOADER_LOG_HEAD;
+ 
+ 	if (loader_log_linear) {
+@@ -335,6 +342,20 @@ loader_log_puts(const char *s)
+ 	}
+ }
+ 
++static void
++loader_log_decimal(uint32_t value)
++{
++	char digits[10];
++	uint32_t count = 0;
++	do {
++		digits[count++] = '0' + value % 10;
++		value /= 10;
++	} while (value != 0);
++	while (count != 0) {
++		loader_log_putc(digits[--count]);
++	}
++}
++
+ /*
+  * Everything printf()/IOLog()/os_log wrote ends up in the kernel message
+  * buffer (what dmesg shows), whether or not a console displayed it.
+@@ -343,10 +364,19 @@ static void
+ loader_log_append_msgbuf(void)
+ {
+ 	struct msgbuf *mb = msgbufp;
++	uint32_t copied = 0;
++	uint32_t console_bytes = loader_log_len;
+ 
+ 	if (mb == NULL || mb->msg_bufc == NULL || mb->msg_size <= 0 || mb->msg_bufx < 0 || mb->msg_bufx > mb->msg_size) {
+ 		return;
+ 	}
++	loader_log_puts("\nACE6 RETURN LOG capacity=");
++	loader_log_decimal(LOADER_LOG_SIZE);
++	loader_log_puts(" console-bytes=");
++	loader_log_decimal(console_bytes);
++	loader_log_puts(" msgbuf-capacity=");
++	loader_log_decimal((uint32_t)mb->msg_size);
++	loader_log_puts("\n");
+ 	loader_log_puts("\n--- kernel message buffer ---\n");
+ 	/* oldest data first: [bufx, size) is only meaningful once the buffer has wrapped */
+ 	for (int pass = 0; pass < 2; pass++) {
+@@ -355,9 +385,19 @@ loader_log_append_msgbuf(void)
+ 		for (int i = from; i < to; i++) {
+ 			if (mb->msg_bufc[i] != 0) {
+ 				loader_log_putc(mb->msg_bufc[i]);
++				copied++;
+ 			}
+ 		}
+ 	}
++	loader_log_puts("\nACE6 RETURN MSGBUF copied=");
++	loader_log_decimal(copied);
++	loader_log_puts(" capacity=");
++	loader_log_decimal((uint32_t)mb->msg_size);
++	loader_log_puts(" dropped=");
++	loader_log_decimal(loader_log_dropped);
++	loader_log_puts(" within-budget=");
++	loader_log_decimal(mb->msg_size <= LOADER_MSGBUF_LIMIT);
++	loader_log_puts("\n");
+ }
+ 
+ void
+@@ -370,6 +410,18 @@ loader_return(void)
+ 	 * on that processor only (on another one it has it call loader_return() in its turn).
+ 	 */
+ 	psci_smp_stop_others();
++#endif
++#ifdef HAKIOS_ACE6_USB
++	extern void hakios_ace6_usb_quiesce(void);
++	hakios_ace6_usb_quiesce();
++#endif
++#ifdef HAKIOS_ACE6_BUTTONS
++	extern void hakios_ace6_buttons_quiesce(void);
++	hakios_ace6_buttons_quiesce();
++#endif
++#ifdef HAKIOS_ACE6_S3910
++	extern void hakios_ace6_s3910_quiesce(void);
++	hakios_ace6_s3910_quiesce();
+ #endif
+ 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
+ 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
+@@ -397,15 +449,53 @@ loader_return(void)
+ 			loader_log_putc(*c);
+ 		}
+ 	}
++	uint32_t bytes_before_marker = loader_log_len;
++	loader_log_puts("\nACE6 RETURN LOG END bytes-before-marker=");
++	loader_log_decimal(bytes_before_marker);
++	loader_log_puts(" dropped=");
++	loader_log_decimal(loader_log_dropped);
++	loader_log_puts("\n");
+ 	loader_jump(0, 0);
+ }
+ 
+ /* Bring-up aid: stop here if the loader asked for checkpoint n. */
++extern int Ace6FramebufferProbe(void);
++bool Ace6FramebufferProbeRequested(void);
++bool
++Ace6FramebufferProbeRequested(void)
++{
++    return loader_stub_slot[1] != 0 && loader_stub_slot[2] == 75;
++}
++
+ void
+ loader_checkpoint(uint64_t n)
+ {
++	/* The ordinary DEVELOPMENT kprintf route may be disabled or have no
++	 * serial device. Record bounded checkpoints directly, without UART MMIO.
++	 * No effect when no checkpoint test was requested by the loader. */
++	if (loader_stub_slot[1] != 0 && loader_stub_slot[2] != 0) {
++		char line[48] = "[ace6 checkpoint ";
++		unsigned at = sizeof("[ace6 checkpoint ") - 1;
++		char digits[20];
++		unsigned count = 0;
++		uint64_t value = n;
++		do {
++			digits[count++] = '0' + value % 10;
++			value /= 10;
++		} while (value != 0);
++		while (count != 0) line[at++] = digits[--count];
++		line[at++] = ']'; line[at++] = '\n'; line[at] = 0;
++		loader_log_line(line);
++	}
+ 	if (loader_stub_slot[2] == n) {
++		if (n == 75 && Ace6FramebufferProbe() != 0) {
++			loader_log_line("ACE6 FB PROBE NOT CONFIRMED.\n");
++		}
+ 		loader_jump(2, n);
++		/* A requested stop must never fall through into later hardware init
++		 * if its return preconditions fail. The early exception vector logs
++		 * this BRK and returns to the loader instead. */
++		__builtin_trap();
+ 	}
+ }
+ 
+diff --git a/xnu/files/osfmk/arm64/psci_smp.c b/xnu/files/osfmk/arm64/psci_smp.c
+index 221defa..b8d178f 100644
+--- a/xnu/files/osfmk/arm64/psci_smp.c
++++ b/xnu/files/osfmk/arm64/psci_smp.c
+@@ -62,8 +62,9 @@ extern void loader_return(void);
+ extern void loader_log_putc(char c);
+ extern unsigned long gVirtBase, gPhysBase;
+ 
+-/* The firmware is called with HVC, not SMC. (start.s reads this too, at its physical address.) */
++/* Chosen PSCI method; zero is SMC. start.s also reads this at its physical address. */
+ uint32_t psci_smp_hvc;
++static bool psci_smp_require_off;
+ 
+ /*
+  * Left by a core that took an exception between its first instruction and the kernel's vectors
+@@ -93,10 +94,10 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+ 
+ 	if (psci_smp_hvc) {
+ 		__asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+-                    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
++                    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
+ 	} else {
+ 		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+-                    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
++                    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
+ 	}
+ 	return (int64_t)x0;
+ }
+@@ -124,6 +125,11 @@ psci_smp_init(void)
+ 	    size >= 3 && strncmp((const char *)prop, "hvc", 3) == 0) {
+ 		psci_smp_hvc = 1;
+ 	}
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++	    SecureDTGetProperty(chosen, "psci-require-off", &prop, &size) == kSuccess &&
++	    size == sizeof(uint32_t) && *(const uint32_t *)prop == 1) psci_smp_require_off = true;
++	printf("psci: method=%s require_off=%u cpus=%u\n", psci_smp_hvc ? "hvc" : "smc",
++	    psci_smp_require_off, ml_get_cpu_count());
+ }
+ 
+ /* A processor other than the boot processor says how far it has come. */
+@@ -198,7 +204,8 @@ psci_smp_start_cpu(int cpu)
+ 	clock_interval_to_deadline(PSCI_SMP_START_SECONDS, NSEC_PER_SEC, &deadline);
+ 	do {
+ 		stage = os_atomic_load(&psci_smp_cpu_stage[cpu], acquire);
+-		if (stage >= PSCI_SMP_CPU_RUNNING) {
++		if (stage == PSCI_SMP_CPU_RUNNING) {
++			printf("psci: cpu %d MPIDR=0x%x JOINED scheduler\n", cpu, phys_id);
+ 			return KERN_SUCCESS;
+ 		}
+ 		/* memory, not this processor's copy of it */
+@@ -217,7 +224,9 @@ psci_smp_start_cpu(int cpu)
+ 		printf("psci: cpu %d (MPIDR 0x%llx) took an exception on its way in and has switched itself off: "
+ 		    "ESR 0x%llx ELR 0x%llx FAR 0x%llx LR 0x%llx SP 0x%llx (ELR and LR as kernel addresses: 0x%llx 0x%llx)\n",
+ 		    cpu, f->mpidr, f->esr, f->elr, f->far, f->lr, f->sp, f->elr + to_virtual, f->lr + to_virtual);
+-		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);        /* nothing of it is left to stop */
++		/* An exception report precedes CPU_OFF: keep tracking until firmware proves it is off. */
++		if (psci_call(PSCI_AFFINITY_INFO, phys_id, 0, 0) == PSCI_AFFINITY_OFF)
++			os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);
+ 	} else {
+ 		printf("psci: cpu %d (MPIDR 0x%x) was started %d seconds ago and has not joined: %s\n",
+ 		    cpu, phys_id, PSCI_SMP_START_SECONDS,
+@@ -260,6 +269,49 @@ psci_smp_note(const char *what, int cpu)
+ 	}
+ }
+ 
++static void
++psci_smp_log_counts(int cpu, uint32_t phys_id, int64_t state)
++{
++	char line[192];
++	uint64_t timer, signal;
++	gic_v3_irq_counts(cpu, &timer, &signal);
++	snprintf(line, sizeof(line), "\nACE6 SMP CPU cpu=%d MPIDR=0x%x stage=%u timer=%llu ipi=%llu firmware=%lld\n",
++	    cpu, phys_id, os_atomic_load(&psci_smp_cpu_stage[cpu], acquire), timer, signal, state);
++	for (const char *c = line; *c; c++) loader_log_putc(*c);
++}
++
++/* Opt-in early platform test. The matching loader profile and build review
++ * require all device drivers disabled, before the platform publishes graphics. */
++void
++psci_smp_diagnostic(void)
++{
++	DTEntry chosen;
++	void const *prop;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "smp-diagnostic-no-drivers", &prop, &size) != kSuccess ||
++	    size != sizeof(uint32_t) || *(const uint32_t *)prop != 1) return;
++	psci_smp_note(" begins isolated secondary/IPI probe; no device drivers built\n", cpu_number());
++	uint64_t duration = __builtin_arm_rsr64("CNTFRQ_EL0") / 100;
++	for (unsigned round = 0; round < 5; round++) {
++		for (int cpu = 0; cpu <= ml_get_max_cpu_number(); cpu++) {
++			cpu_data_t *cdp = cpu_datap(cpu);
++			if (cdp != NULL && os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) == PSCI_SMP_CPU_RUNNING)
++				gic_v3_irq_signal(cdp->cpu_phys_id);
++		}
++		uint64_t start = __builtin_arm_rsr64("CNTVCT_EL0");
++		while (__builtin_arm_rsr64("CNTVCT_EL0") - start < duration) __asm__ volatile ("yield");
++	}
++	for (int cpu = 0; cpu <= ml_get_max_cpu_number(); cpu++) {
++		cpu_data_t *cdp = cpu_datap(cpu);
++		if (cdp != NULL) psci_smp_log_counts(cpu, cdp->cpu_phys_id,
++		    psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0));
++	}
++	psci_smp_note(" isolated probe finished; requesting verified secondary OFF and UEFI return\n", cpu_number());
++	loader_return();
++	for (;;) __builtin_arm_wfi();
++}
++
+ /* Tell every core but this one to switch itself off (psci_smp_stop_here() is where they hear it). */
+ static void
+ psci_smp_stop_rest(void)
+@@ -340,22 +392,25 @@ psci_smp_stop_others(void)
+ 		if (cpu == me || cdp == NULL || !(psci_smp_started & (1u << cpu))) {
+ 			continue;
+ 		}
+-		while (now < deadline) {
+-			if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) == PSCI_SMP_CPU_OFF) {
+-				/* it has said it is going; the firmware knows when it has gone (if it can tell at all) */
+-				int64_t state = psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0);
+-
+-				if (state == PSCI_AFFINITY_OFF || state < 0) {
+-					break;
+-				}
+-			}
++		int64_t state;
++		do {
++			state = psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0);
++			if (state == PSCI_AFFINITY_OFF || (!psci_smp_require_off && state < 0 &&
++			    os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) == PSCI_SMP_CPU_OFF)) break;
+ 			now = mach_absolute_time();
+-		}
+-		if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) != PSCI_SMP_CPU_OFF &&
+-		    psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0) != PSCI_AFFINITY_OFF) {
++		} while (now < deadline);
++		if (psci_smp_require_off) {
++			psci_smp_log_counts(cpu, cdp->cpu_phys_id, state);
++			if (state != PSCI_AFFINITY_OFF) {
++				psci_smp_note(" OFF UNPROVEN; return blocked; hardware restart required\n", cpu);
++				for (;;) __builtin_arm_wfi();
++			}
++			psci_smp_note(" FIRMWARE OFF VERIFIED\n", cpu);
++		} else if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) != PSCI_SMP_CPU_OFF && state != PSCI_AFFINITY_OFF) {
+ 			psci_smp_note(" did not stop: it is left running\n", cpu);
+ 		}
+ 	}
++	if (psci_smp_require_off) psci_smp_log_counts(me, cpu_datap(me)->cpu_phys_id, 0);
+ }
+ 
+ /*
+diff --git a/xnu/files/osfmk/arm64/psci_smp.h b/xnu/files/osfmk/arm64/psci_smp.h
+index 1d9a693..e384278 100644
+--- a/xnu/files/osfmk/arm64/psci_smp.h
++++ b/xnu/files/osfmk/arm64/psci_smp.h
+@@ -19,6 +19,7 @@ extern void             psci_smp_init(void);
+ extern kern_return_t    psci_smp_start_cpu(int cpu);
+ extern void             psci_smp_cpu_reached(uint32_t stage);
+ extern void             psci_smp_cpu_running(void);
++extern void             psci_smp_diagnostic(void);
+ extern void             psci_smp_cpu_off(void) __dead2;
+ 
+ extern void             psci_smp_stop_others(void);
+@@ -29,6 +30,7 @@ extern void             gic_v3_irq_signal(uint32_t phys_id);
+ extern void             gic_v3_irq_signal_stop(uint32_t phys_id);
+ extern void             gic_v3_irq_quiesce(void);
+ extern void             gic_v3_irq_cpu_shutdown(void);
++extern void             gic_v3_irq_counts(int cpu, uint64_t *timer, uint64_t *signal);
+ 
+ __END_DECLS
+ 
+diff --git a/xnu/hakios.patch b/xnu/hakios.patch
+index 3bade39..245f69a 100644
+--- a/xnu/hakios.patch
++++ b/xnu/hakios.patch
+@@ -2392,10 +2392,9 @@ index 94e91306b143..0ec1323086b7 100644
+  #endif
+  
+ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+-index e76e7e70ab9c..828a51171c7e 100644
+ --- a/osfmk/arm64/machine_routines.c
+ +++ b/osfmk/arm64/machine_routines.c
+-@@ -734,6 +734,9 @@ ml_get_machine_mem(void)
++@@ -734,6 +734,9 @@
+  	return machine_info.memory_size;
+  }
+  
+@@ -2405,7 +2404,7 @@ index e76e7e70ab9c..828a51171c7e 100644
+  __attribute__((noreturn))
+  void
+  halt_all_cpus(boolean_t reboot)
+-@@ -745,6 +748,9 @@ halt_all_cpus(boolean_t reboot)
++@@ -745,6 +748,9 @@
+  		printf("CPU halted\n");
+  		PEHaltRestart(kPEHaltCPU);
+  	}
+@@ -2415,7 +2414,7 @@ index e76e7e70ab9c..828a51171c7e 100644
+  	while (1) {
+  		;
+  	}
+-@@ -932,6 +938,99 @@ ml_read_chip_revision(unsigned int *rev __unused)
++@@ -932,6 +938,99 @@
+  #endif
+  }
+  
+@@ -2515,7 +2514,7 @@ index e76e7e70ab9c..828a51171c7e 100644
+  void
+  ml_parse_cpu_topology(void)
+  {
+-@@ -945,6 +1044,7 @@ ml_parse_cpu_topology(void)
++@@ -945,6 +1044,7 @@
+  	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
+  	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+  	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
+@@ -2523,7 +2522,7 @@ index e76e7e70ab9c..828a51171c7e 100644
+  
+  	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
+  	// so that we trigger a panic later in the boot process, once serial is enabled.
+-@@ -1005,6 +1105,20 @@ ml_parse_cpu_topology(void)
++@@ -1005,6 +1105,20 @@
+  		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
+  
+  		cpu->l2_access_penalty = (uint32_t)ml_readprop(child, "l2-access-penalty", 0);
+@@ -2544,7 +2543,7 @@ index e76e7e70ab9c..828a51171c7e 100644
+  		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
+  		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
+  		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
+-@@ -1107,6 +1221,7 @@ ml_parse_cpu_topology(void)
++@@ -1107,6 +1221,7 @@
+  	cluster_offsets[0] = 0;
+  #endif
+  	assert(topology_info.boot_cpu != NULL);
+@@ -2552,7 +2551,19 @@ index e76e7e70ab9c..828a51171c7e 100644
+  	ml_read_chip_revision(&topology_info.chip_revision);
+  
+  	/*
+-@@ -1427,17 +1542,15 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
++@@ -1183,7 +1298,11 @@
++ int
++ ml_get_cpu_number(uint32_t phys_id)
++ {
+++#if defined(GENERIC_PSCI_SMP)
+++	phys_id &= 0x00ffffff; /* Aff2.Aff1.Aff0: matches the loader CPU reg values. */
+++#else
++ 	phys_id &= MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
+++#endif
++ 
++ 	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
++ 		if (topology_info.cpus[i].phys_id == phys_id) {
++@@ -1427,17 +1546,15 @@
+  	processor_t processor = PERCPU_GET_RELATIVE(processor, cpu_data, this_cpu_datap);
+  	if (!is_boot_cpu) {
+  		processor_init(processor, this_cpu_datap->cpu_number, pset);
+@@ -2566,7 +2577,8 @@ index e76e7e70ab9c..828a51171c7e 100644
+ -			 */
+ -			processor_set_primary(processor, master_processor);
+ -		}
+- 	}
++-	}
+++	}
+ +	/*
+ +	 * Cores that have a non-zero L2 access penalty compared
+ +	 * to the boot processor should be de-prioritized by the
+@@ -2578,7 +2590,7 @@ index e76e7e70ab9c..828a51171c7e 100644
+  
+  	*processor_out = processor;
+  	*ipi_handler_out = cpu_signal_handler;
+-@@ -2237,8 +2350,16 @@ _enable_virtual_timer(void)
++@@ -2237,8 +2354,16 @@
+  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+  
+  	__builtin_arm_wsr64("CNTV_CTL_EL0", cntvctl);
+@@ -2596,10 +2608,9 @@ index e76e7e70ab9c..828a51171c7e 100644
+  
+  void
+ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+-index e5336e5a1cce..a54e35035cde 100644
+ --- a/osfmk/arm64/start.s
+ +++ b/osfmk/arm64/start.s
+-@@ -126,6 +126,27 @@ LEXT(LowResetVectorBase)
++@@ -126,6 +126,27 @@
+  	.globl EXT(reset_vector)
+  LEXT(reset_vector)
+  	// Preserve x0 for start_first_cpu, if called
+@@ -2627,7 +2638,7 @@ index e5336e5a1cce..a54e35035cde 100644
+  	// Unlock the core for debugging
+  	msr		OSLAR_EL1, xzr
+  	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+-@@ -136,6 +157,7 @@ LEXT(reset_vector)
++@@ -136,6 +157,7 @@
+  	add     x0, x0, EXT(LowExceptionVectorBase)@pageoff
+  	msr     VBAR_EL1, x0
+  #endif
+@@ -2635,71 +2646,84 @@ index e5336e5a1cce..a54e35035cde 100644
+  
+  
+  
+-@@ -143,7 +165,9 @@ LEXT(reset_vector)
++@@ -143,7 +165,10 @@
+  	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+  	add		x19, x19, EXT(ResetHandlerData)@pageoff
+  	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+ -#if HAS_CLUSTER
+-+#if HAS_CLUSTER || defined(GENERIC_PSCI_SMP)
+-+	// (generic boards: some number their cores in Affinity1 and leave Affinity0 at zero;
+-+	// a cpu data's phys id is both fields, as the device tree's "reg" has them)
+++#if defined(GENERIC_PSCI_SMP)
+++	// Generic CPU identities include Aff2 (Ace6 cores 6 and 7).
+++	and		x0, x15, #0xFFFFFF
+++#elif HAS_CLUSTER
+  	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
+  #else
+  	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+-@@ -233,40 +257,175 @@ LEXT(_start)
++@@ -233,40 +258,175 @@
+  	.global	EXT(LowExceptionVectorBase)
+  LEXT(LowExceptionVectorBase)
+  	/* EL1 SP 0 */
+ -	b		.
+-+	b		Lloader_early_exception
+- 	.align	7
++-	.align	7
+ -	b		.
+-+	b		Lloader_early_exception
+- 	.align	7
++-	.align	7
+ -	b		.
+-+	b		Lloader_early_exception
+- 	.align	7
++-	.align	7
+ -	b		.
+++	b		Lloader_early_exception
+++	.align	7
+++	b		Lloader_early_exception
+++	.align	7
+++	b		Lloader_early_exception
+++	.align	7
+ +	b		Lloader_early_exception
+  	/* EL1 SP1 */
+  	.align	7
+ -	b		.
+-+	b		Lloader_early_exception
+- 	.align	7
++-	.align	7
+ -	b		.
+-+	b		Lloader_early_exception
+- 	.align	7
++-	.align	7
+ -	b		.
+-+	b		Lloader_early_exception
+- 	.align	7
++-	.align	7
+ -	b		.
+++	b		Lloader_early_exception
+++	.align	7
+++	b		Lloader_early_exception
+++	.align	7
+++	b		Lloader_early_exception
+++	.align	7
+ +	b		Lloader_early_exception
+  	/* EL0 64 */
+  	.align	7
+ -	b		.
+-+	b		Lloader_early_exception
+- 	.align	7
++-	.align	7
+ -	b		.
+-+	b		Lloader_early_exception
+- 	.align	7
++-	.align	7
+ -	b		.
+-+	b		Lloader_early_exception
+- 	.align	7
++-	.align	7
+ -	b		.
+++	b		Lloader_early_exception
+++	.align	7
+++	b		Lloader_early_exception
+++	.align	7
+++	b		Lloader_early_exception
+++	.align	7
+ +	b		Lloader_early_exception
+  	/* EL0 32 */
+  	.align	7
+ -	b		.
+-+	b		Lloader_early_exception
+- 	.align	7
++-	.align	7
+ -	b		.
+-+	b		Lloader_early_exception
+- 	.align	7
++-	.align	7
+ -	b		.
+-+	b		Lloader_early_exception
+- 	.align	7
++-	.align	7
+ -	b		.
+ +	b		Lloader_early_exception
+++	.align	7
+++	b		Lloader_early_exception
+++	.align	7
+++	b		Lloader_early_exception
+++	.align	7
+++	b		Lloader_early_exception
+ +
+ +/*
+ + * Early-boot exceptions used to spin here. When the XNU loader has patched
+@@ -2838,7 +2862,7 @@ index e5336e5a1cce..a54e35035cde 100644
+  	.align 12, 0
+  
+  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
+-@@ -452,22 +611,51 @@ start_cpu:
++@@ -452,21 +612,50 @@
+   * Cold boot init routine.  Called from __start
+   *   x0 - Boot args
+   */
+@@ -2877,23 +2901,23 @@ index e5336e5a1cce..a54e35035cde 100644
+  
+  	mov		x20, x0
+  	mov		x21, #0
+-+	LOADER_CHECKPOINT 1
+- 
++-
+ -	// Set low reset vector before attempting any loads
+++	LOADER_CHECKPOINT 1
+++
+ +	// Set low reset vector before attempting anything that might trap
+ +	// (under a third-party hypervisor even the OS lock write below can).
+  	adrp	x0, EXT(LowExceptionVectorBase)@page
+  	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
+  	MSR_VBAR_EL1_X0
+- 
+++
+ +	// Unlock the core for debugging
+ +	msr		OSLAR_EL1, xzr
+ +	LOADER_CHECKPOINT 2
+-+
++ 
+  
+  	// Get the kernel memory parameters from the boot args
+- 	ldr		x22, [x20, BA_VIRT_BASE]			// Get the kernel virt base
+-@@ -612,6 +800,7 @@ Lkernelcache_base_found:
++@@ -612,6 +801,7 @@
+  	/* Ensure TTEs are visible */
+  	dsb		ish
+  
+@@ -2901,7 +2925,7 @@ index e5336e5a1cce..a54e35035cde 100644
+  
+  	b		common_start
+  
+-@@ -686,7 +875,10 @@ common_start:
++@@ -686,7 +876,10 @@
+  	dsb		ish
+  
+  
+@@ -2913,7 +2937,7 @@ index e5336e5a1cce..a54e35035cde 100644
+  	// Setup timer interrupt routing; must be done before MMU is enabled
+  	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+  	and		x15, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+-@@ -740,10 +932,17 @@ common_start:
++@@ -740,10 +933,17 @@
+  	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+  #endif /* HAS_APPLE_PAC */
+  
+diff --git a/xnuloader/efi.h b/xnuloader/efi.h
+index 2d35c83..df97a97 100644
+--- a/xnuloader/efi.h
++++ b/xnuloader/efi.h
+@@ -184,6 +184,9 @@ typedef struct {
+ 	efi_handle parent;
+ 	void *system_table;
+ 	efi_handle device;                      /* the device the image was loaded from: the volume to look on */
++	void *file_path, *reserved;
++	uint32_t load_options_size, pad2;
++	void *load_options;
+ } efi_loaded_image;                             /* (the specification goes on; nothing more is read) */
+ 
+ typedef struct efi_file {
+diff --git a/xnuloader/loader.c b/xnuloader/loader.c
+index 422f9d3..99e4496 100644
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -10,12 +10,22 @@
+  *   - exits boot services, turns the MMU off and jumps to the kernel entry
+  */
+ #include "efi.h"
++#include "cpu-topology.h"
+ #include "identity.h"         /* who Darwin shall think we are: from the iPhone's own device tree (mkidentity.py) */
++#ifdef HAKIOS_ACE6_ADSP_FIRMWARE
++#include "../devices/ace6/power/AdspFirmwarePlacement.h"
++#endif
+ 
+ /* ------------------------------------------------------------------------ */
+ /* Fixed conventions shared with the boot shim, the packer and the kernel   */
+ 
++#ifdef HAKIOS_ACE6_EARLY
++#include "../devices/ace6/early-loader-contract.h"
++#define PAYLOAD_BASE ACE6_PAYLOAD_BASE
++static void (*ace6_console_putc)(char);
++#else
+ #define PAYLOAD_BASE        0xF0000000ULL
++#endif
+ #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
+ 
+ struct payload_header { uint32_t magic; uint32_t size; };
+@@ -24,7 +34,11 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
+ #define KERNEL_VIRT_BASE    0xFFFFFFF004000000ULL /* boot_args.virtBase */
+ #define KERNEL_LINK_OFFSET  0x03000000ULL         /* kernel text sits 48 MB above the base */
+ #define BASE_ALIGN          0x02000000ULL         /* 32 MB: L2 block size with 16K pages */
++#ifdef HAKIOS_ACE6_EARLY
++#define MAX_MEM_SIZE (ACE6_KERNEL_END - ACE6_KERNEL_BASE)
++#else
+ #define MAX_MEM_SIZE        0x180000000ULL        /* 6 GB; the kernel's bootstrap page tables cover 8 */
++#endif
+ /*
+  * A root image too big for the payload area is placed here, at a fixed
+  * offset inside the kernel's memory window, once; it then survives any
+@@ -179,11 +193,16 @@ static int screen_quiet_before_run;
+ static void
+ put_char(char c)
+ {
++#ifndef HAKIOS_ACE6_EARLY
+ 	char16 w[3] = { 0, 0, 0 };
++#endif
+ 
+ 	if (log_len < sizeof(log_buf) - 1) {
+ 		log_buf[log_len++] = c;
+ 	}
++#ifdef HAKIOS_ACE6_EARLY
++	if (ace6_console_putc && !screen_quiet) ace6_console_putc(c);
++#else
+ 	if (ST->con_out != NULL && !screen_quiet) {
+ 		if (c == '\n') {
+ 			w[0] = '\r', w[1] = '\n';
+@@ -192,6 +211,7 @@ put_char(char c)
+ 		}
+ 		ST->con_out->output_string(ST->con_out, w);
+ 	}
++#endif
+ }
+ 
+ /* printf subset: %s %x %d (64-bit values), %% */
+@@ -347,7 +367,11 @@ static void hc_take_back(const char *when);
+ static void
+ write_logs(const char *klog, uint64_t klog_len)
+ {
++#ifdef HAKIOS_ACE6_EARLY
++	efi_block_io *bio = NULL; /* RAM/console only, regardless of available protocols. */
++#else
+ 	efi_block_io *bio = find_log_partition();
++#endif
+ 
+ 	compose_logs(klog, klog_len);
+ 	if (bio == NULL) {
+@@ -554,11 +578,14 @@ struct platform {
+ 	const char *name;
+ 	uint64_t io_base, io_size;       /* one window covering the SoC peripherals */
+ 	uint64_t gic_dist, gic_redist;   /* GICv3 */
++	uint64_t gic_redist_size, gic_redist_stride; /* zero keeps the generic defaults */
+ 	uint64_t uart;                   /* PL011, 0 if none */
+ 	int psci_hvc;                    /* the firmware's power interface is called with HVC, not SMC */
+ 	int log_other_cpu;               /* keep notes in the log partition while a kernel starts on another core */
+ 	int cores;                       /* at most this many processor cores, numbered from 0 ... */
+ 	int core_shift;                  /* ... in this bit of MPIDR: the phone numbers them in the second affinity field */
++	const uint32_t *cpu_affinity;     /* explicit Aff2.Aff1.Aff0 table, or NULL for a linear layout */
++	int require_psci_off;            /* never reuse a secondary whose firmware OFF state is unknown */
+ 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
+ 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
+ };
+@@ -588,186 +615,41 @@ static const struct platform platform_redwood = {
+ 	.small_cores = 0x0f,
+ };
+ 
++#ifdef HAKIOS_ACE6_EARLY
++#include "../devices/ace6/smp/Topology.h"
++#ifndef HAKIOS_ACE6_SMP_CORES
++#define HAKIOS_ACE6_SMP_CORES 1
++#endif
++#if HAKIOS_ACE6_SMP_CORES < 1 || HAKIOS_ACE6_SMP_CORES > 8
++#error Invalid Ace6 CPU count
++#endif
++static const struct platform platform_ace6_early = {
++	.name = "ace6-early", .io_base = 0x00400000, .io_size = 0x3FC00000,
++	.gic_dist = 0x16000000, .gic_redist = 0x16080000,
++	.gic_redist_size = ACE6_GICR_SIZE, .gic_redist_stride = ACE6_GICR_STRIDE,
++	.cores = HAKIOS_ACE6_SMP_CORES, .core_shift = 8, .psci_hvc = 0,
++	.cpu_affinity = ace6_cpu_affinity, .require_psci_off = 1,
++};
++#endif
++
+ /* ------------------------------------------------------------------------ */
+ 
+ static void
+ reboot(void)
+ {
++#ifdef HAKIOS_ACE6_EARLY
++	print("Ace6 diagnostic halt; restart with hardware keys.\n");
++	for (;;) __asm__ volatile ("wfi");
++#else
+ 	hc_take_back("before the reset");
+ 	flush_log();
+ 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+ 	for (;;) {
+ 	}
++#endif
+ }
+ 
+-/*
+- * Return-from-kernel support.
+- *
+- * Boot services are never exited: UEFI stays resident outside XNU's memory
+- * window. loader_save_ctx() records the UEFI execution environment and
+- * returns 0. When the kernel is done it jumps to loader_return_stub (mapped
+- * 1:1 or with the MMU off) with x0 = PA of its log, x1 = length, x2 = reason
+- * (0 = orderly, 1 = early exception, then x3..x7 = ESR, ELR, FAR, LR, SP).
+- * The stub switches the MMU off, reinstates the saved environment and makes
+- * loader_save_ctx() return a second time, with 1.
+- *
+- * The EL1 physical timer (CNTP_*) is deliberately left alone: the Qualcomm
+- * hypervisor traps it. The CTX_CNTP_* slots are unused.
+- */
+-enum {
+-	CTX_TTBR0, CTX_TCR, CTX_MAIR, CTX_SCTLR, CTX_VBAR, CTX_CPACR, CTX_SP, CTX_SPSEL, CTX_DAIF,
+-	CTX_CNTV_CTL, CTX_CNTV_CVAL, CTX_CNTP_CTL, CTX_CNTP_CVAL, CTX_CNTKCTL,
+-	CTX_X18, CTX_X19, /* ... x30 */
+-	CTX_LOG_PA = CTX_X19 + 12, CTX_LOG_LEN, CTX_REASON, CTX_ESR, CTX_ELR, CTX_FAR, CTX_LR, CTX_KSP,
+-	CTX_TPIDR_EL1, CTX_TPIDR_EL0, CTX_TPIDRRO_EL0, CTX_SP_EL0, CTX_CONTEXTIDR, CTX_MDSCR, CTX_FPCR, CTX_FPSR,
+-	CTX_ICC_PMR, CTX_ICC_IGRPEN1, CTX_ICC_BPR1, CTX_COUNT
+-};
+-uint64_t loader_ctx[CTX_COUNT];
+-int loader_save_ctx(void);
+-void loader_return_stub(void);
+-
+-__asm__ (
+-        ".text\n"
+-        ".balign 64\n"
+-        ".globl loader_save_ctx\n"
+-        "loader_save_ctx:\n"
+-        "  adrp x10, loader_ctx\n"
+-        "  add  x10, x10, :lo12:loader_ctx\n"
+-        "  mrs x9, ttbr0_el1\n   str x9, [x10, #0]\n"
+-        "  mrs x9, tcr_el1\n     str x9, [x10, #8]\n"
+-        "  mrs x9, mair_el1\n    str x9, [x10, #16]\n"
+-        "  mrs x9, sctlr_el1\n   str x9, [x10, #24]\n"
+-        "  mrs x9, vbar_el1\n    str x9, [x10, #32]\n"
+-        "  mrs x9, cpacr_el1\n   str x9, [x10, #40]\n"
+-        "  mov x9, sp\n          str x9, [x10, #48]\n"
+-        "  mrs x9, spsel\n       str x9, [x10, #56]\n"
+-        "  mrs x9, daif\n        str x9, [x10, #64]\n"
+-        "  mrs x9, cntv_ctl_el0\n  str x9, [x10, #72]\n"
+-        "  mrs x9, cntv_cval_el0\n str x9, [x10, #80]\n"
+-        "  mrs x9, cntkctl_el1\n   str x9, [x10, #104]\n"
+-        /* Qualcomm's UEFI has its own thread scheduler and keeps its current-thread
+-         * pointer in TPIDR_EL1; the kernel overwrites it, so it must come back intact. */
+-        "  mrs x9, tpidr_el1\n     str x9, [x10, #280]\n"
+-        "  mrs x9, tpidr_el0\n     str x9, [x10, #288]\n"
+-        "  mrs x9, tpidrro_el0\n   str x9, [x10, #296]\n"
+-        "  mrs x9, contextidr_el1\n str x9, [x10, #312]\n"
+-        "  mrs x9, mdscr_el1\n     str x9, [x10, #320]\n"
+-        "  mrs x9, s3_3_c4_c4_0\n          str x9, [x10, #328]\n"
+-        "  mrs x9, s3_3_c4_c4_1\n          str x9, [x10, #336]\n"
+-        /* GICv3 CPU interface: the kernel reprograms it for its own interrupts */
+-        "  mrs x9, icc_pmr_el1\n     str x9, [x10, #344]\n"
+-        "  mrs x9, icc_igrpen1_el1\n str x9, [x10, #352]\n"
+-        "  mrs x9, icc_bpr1_el1\n    str x9, [x10, #360]\n"
+-        "  mrs x9, spsel\n"
+-        "  cbz x9, 1f\n"                  /* SP_EL0 is only accessible while running on SP_EL1 */
+-        "  mrs x9, sp_el0\n        str x9, [x10, #304]\n"
+-        "1:\n"
+-        "  str x18, [x10, #112]\n"
+-        "  stp x19, x20, [x10, #120]\n"
+-        "  stp x21, x22, [x10, #136]\n"
+-        "  stp x23, x24, [x10, #152]\n"
+-        "  stp x25, x26, [x10, #168]\n"
+-        "  stp x27, x28, [x10, #184]\n"
+-        "  stp x29, x30, [x10, #200]\n"
+-        "  mov x0, #0\n"
+-        "  ret\n"
+-        ".balign 64\n"
+-        ".globl loader_return_stub\n"
+-        "loader_return_stub:\n"
+-        "  msr daifset, #0xf\n"
+-        /* PSTATE bits the kernel may have left set. PAN in particular is fatal:
+-         * UEFI maps its memory as EL0-accessible, so with PAN every data access
+-         * (including the exception handler's own stack push) faults. */
+-        "  .inst 0xd500409f\n"          /* msr PAN, #0 */
+-        "  .inst 0xd500407f\n"          /* msr UAO, #0 */
+-        "  mrs x9, sctlr_el1\n"
+-        "  bic x9, x9, #0x1\n"
+-        "  bic x9, x9, #0x4\n"
+-        "  bic x9, x9, #0x1000\n"
+-        "  msr sctlr_el1, x9\n"
+-        "  isb\n"
+-        "  adrp x10, loader_ctx\n"
+-        "  add  x10, x10, :lo12:loader_ctx\n"
+-        "  ldr x9, [x10, #0]\n   msr ttbr0_el1, x9\n"
+-        "  ldr x9, [x10, #8]\n   msr tcr_el1, x9\n"
+-        "  ldr x9, [x10, #16]\n  msr mair_el1, x9\n"
+-        "  ldr x9, [x10, #32]\n  msr vbar_el1, x9\n"
+-        "  ldr x9, [x10, #40]\n  msr cpacr_el1, x9\n"
+-        "  isb\n"
+-        "  tlbi vmalle1\n"
+-        "  dsb sy\n"
+-        "  ic iallu\n"
+-        "  isb\n"
+-        "  ldr x9, [x10, #24]\n  msr sctlr_el1, x9\n"
+-        "  isb\n"
+-        "  ldr x9, [x10, #56]\n"
+-        "  cbz x9, 1f\n"
+-        "  msr spsel, #1\n"
+-        "  ldr x9, [x10, #304]\n msr sp_el0, x9\n"
+-        "  b 2f\n"
+-        "1:\n"
+-        "  msr spsel, #0\n"
+-        "2:\n"
+-        "  ldr x9, [x10, #48]\n  mov sp, x9\n"
+-        "  ldr x9, [x10, #280]\n msr tpidr_el1, x9\n"
+-        "  ldr x9, [x10, #288]\n msr tpidr_el0, x9\n"
+-        "  ldr x9, [x10, #296]\n msr tpidrro_el0, x9\n"
+-        "  ldr x9, [x10, #312]\n msr contextidr_el1, x9\n"
+-        "  ldr x9, [x10, #320]\n msr mdscr_el1, x9\n"
+-        "  ldr x9, [x10, #344]\n msr icc_pmr_el1, x9\n"
+-        "  ldr x9, [x10, #360]\n msr icc_bpr1_el1, x9\n"
+-        "  ldr x9, [x10, #352]\n msr icc_igrpen1_el1, x9\n"
+-        "  ldr x9, [x10, #328]\n msr s3_3_c4_c4_0, x9\n"
+-        "  ldr x9, [x10, #336]\n msr s3_3_c4_c4_1, x9\n"
+-        "  ldr x9, [x10, #104]\n msr cntkctl_el1, x9\n"
+-        "  ldr x9, [x10, #80]\n  msr cntv_cval_el0, x9\n"
+-        "  ldr x9, [x10, #72]\n  msr cntv_ctl_el0, x9\n"
+-        "  ldr x18, [x10, #112]\n"
+-        "  ldp x19, x20, [x10, #120]\n"
+-        "  ldp x21, x22, [x10, #136]\n"
+-        "  ldp x23, x24, [x10, #152]\n"
+-        "  ldp x25, x26, [x10, #168]\n"
+-        "  ldp x27, x28, [x10, #184]\n"
+-        "  ldp x29, x30, [x10, #200]\n"
+-        "  stp x0, x1, [x10, #216]\n"   /* kernel log PA and length, stored with caches on */
+-        "  stp x2, x3, [x10, #232]\n"   /* reason, ESR */
+-        "  stp x4, x5, [x10, #248]\n"   /* ELR, FAR */
+-        "  stp x6, x7, [x10, #264]\n"   /* LR, SP */
+-        "  ldr x9, [x10, #64]\n  msr daif, x9\n"
+-        "  mov x0, #1\n"
+-        "  ret\n"
+-        );
+-
+-__attribute__((noreturn)) static void
+-jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
+-{
+-	__asm__ volatile (
+-                "msr daifset, #0xf\n"
+-                /* Last thing before the MMU goes off: write this stack back to RAM
+-                 * (dirty cache lines do not survive, and we come back to this frame). */
+-                "mov x2, sp\n"
+-                "sub x2, x2, #0x400\n"
+-                "bic x2, x2, #63\n"
+-                "add x3, x2, #0x4000\n"
+-                "1: dc cvac, x2\n"
+-                "add x2, x2, #64\n"
+-                "cmp x2, x3\n"
+-                "b.lo 1b\n"
+-                "dsb sy\n"
+-                "mrs x2, sctlr_el1\n"
+-                "bic x2, x2, #0x1\n"    /* M: MMU off */
+-                "bic x2, x2, #0x4\n"    /* C: data cache off */
+-                "bic x2, x2, #0x1000\n" /* I: instruction cache off */
+-                "msr sctlr_el1, x2\n"
+-                "isb\n"
+-                "ic iallu\n"
+-                "dsb sy\n"
+-                "isb\n"
+-                "mov x0, %1\n"
+-                "br %0\n"
+-                : : "r" (entry), "r" (boot_args_pa) : "x0", "x2", "x3");
+-	__builtin_unreachable();
+-}
++#include "return-path.h"
+ 
+ /* ------------------------------------------------------------------------ */
+ /* The kernel on another core.                                               */
+@@ -2764,8 +2646,14 @@ choose_window(const struct payload_info *pi)
+ 	static uint8_t map_buf[65536];
+ 	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
+ 	uint32_t desc_ver;
++
++#ifndef HAKIOS_ACE6_HIGH_RAM
+ 	uint64_t best_base = 0, best_size = 0;
+ 	uint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE;
++#endif
++#ifdef HAKIOS_ACE6_EARLY
++	if (pi->forced_base) return 0;
++#endif
+ 
+ 	if (win_size != 0) {
+ 		return 1;
+@@ -2774,12 +2662,34 @@ choose_window(const struct payload_info *pi)
+ 		print("GetMemoryMap failed\n");
+ 		return 0;
+ 	}
++	if (map_size > sizeof(map_buf) || desc_size < sizeof(efi_memory_descriptor) ||
++	    map_size % desc_size != 0) return 0;
++#ifdef HAKIOS_ACE6_HIGH_RAM
++	// The high-profile DXE launcher owns the entire range before StartImage.
++	// Never fall back to other free RAM or try to claim an already owned range.
++	for (uint64_t off = 0; off < map_size; off += desc_size) {
++		const efi_memory_descriptor *d = (const void *)(map_buf + off);
++		if (ace6_kernel_claim_valid(d->type, d->phys_start, d->pages)) {
++			win_base = ACE6_KERNEL_BASE;
++			win_size = ACE6_KERNEL_END - ACE6_KERNEL_BASE;
++			print("DXE-owned high phys window %x size %x\n", win_base, win_size);
++			return 1;
++		}
++	}
++	print("High window ownership missing; kernel not started\n");
++	return 0;
++#else
+ 	for (uint64_t off = 0; off < map_size; off += desc_size) {
+ 		efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
+ 		if (d->type != EfiConventionalMemory) {
+ 			continue;
+ 		}
+ 		uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
++#ifdef HAKIOS_ACE6_EARLY
++		if (hi < lo || hi <= ACE6_KERNEL_BASE || lo >= ACE6_KERNEL_END) continue;
++		if (lo < ACE6_KERNEL_BASE) lo = ACE6_KERNEL_BASE;
++		if (hi > ACE6_KERNEL_END) hi = ACE6_KERNEL_END;
++#endif
+ 		/* the payload sits in RAM that UEFI may consider free: stay clear of it */
+ 		if (lo < pay_hi && hi > pay_lo) {
+ 			if (pay_lo - lo > hi - pay_hi && pay_lo > lo) {
+@@ -2803,6 +2713,7 @@ choose_window(const struct payload_info *pi)
+ 	if (best_size > MAX_MEM_SIZE) {
+ 		best_size = MAX_MEM_SIZE;
+ 	}
++	if (best_size == 0) return 0;
+ 	/* UEFI stays alive while the kernel runs, so the kernel must own all of its window. */
+ 	uint64_t claim = best_base;
+ 	efi_status s = BS->allocate_pages(AllocateAddress, EfiLoaderData, best_size >> 12, &claim);
+@@ -2813,6 +2724,7 @@ choose_window(const struct payload_info *pi)
+ 	win_base = best_base;
+ 	win_size = best_size;
+ 	return 1;
++#endif
+ }
+ 
+ /*
+@@ -2837,6 +2749,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	if (!have_checkpoint) {
+ 		checkpoint = pi.checkpoint;
+ 	}
++#ifdef HAKIOS_ACE6_SMP_CHECKPOINT
++#if HAKIOS_ACE6_SMP_CHECKPOINT != 74
++#error Ace6 SMP diagnostic profile must stop before BSD at checkpoint 74
++#endif
++	checkpoint = HAKIOS_ACE6_SMP_CHECKPOINT;
++	print("ACE6 SMP DIAGNOSTIC: forced checkpoint 74 before BSD; no desktop test\n");
++#endif
+ 	const uint8_t *kernel = pi.kernel;
+ 	const struct mach_header_64 *mh = (const struct mach_header_64 *)kernel;
+ 	if (pi.kernel_size < sizeof(*mh) || mh->magic != MH_MAGIC_64) {
+@@ -2960,6 +2879,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	}
+ 	/* everything up to topOfKernelData is the kernel's static region: it must cover both images */
+ 	uint64_t dt_pa = rd1_size != 0 ? rd1_pa + rd1_size : rd_pa + rd_size;
++#ifdef HAKIOS_ACE6_ADSP_FIRMWARE
++	dt_pa = af_dt_address(rd1_pa, rd1_size, phys_base, phys_base + win_size);
++	if (!dt_pa) {
++		print("ACE6 ADSP firmware static placement rejected\n");
++		return 0;
++	}
++	print("ACE6 ADSP FIRMWARE RESERVED base=%x bytes=%x end=%x; APFS extent unchanged\n", ACE6_ADSP_FW_BASE, ACE6_ADSP_FW_BYTES, dt_pa);
++#endif
+ 	uint64_t dt_max = 0x10000;
+ 	uint64_t ba_pa = dt_pa + dt_max;
+ 	uint64_t top = ba_pa + PAGE_SIZE_MAX;
+@@ -3013,8 +2940,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	block_probe_requested = 0;
+ 	block_enabled = 0;
+ 	for (const char *c = pi.cmdline; *c; c++) {
+-		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
+-			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
++		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ')) {
++			if (c[8] < '0' || c[8] > '7' || (c[9] != 0 && c[9] != ' ') ||
++			    !loader_cpu_mpidr(PLAT->cpu_affinity, PLAT->cores, PLAT->core_shift, c[8] - '0', &kernel_mpidr)) {
++				print("invalid or unavailable bootcpu; kernel not started\n");
++				return 0;
++			}
+ 		}
+ 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
+ 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
+@@ -3244,6 +3175,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	dt_prop_u32(&w, "display-rotation", 0);
+ 	/* how the kernel is to ask the firmware for more cores (PSCI) */
+ 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
++	if (plat->require_psci_off) dt_prop_u32(&w, "psci-require-off", 1);
++#ifdef HAKIOS_ACE6_SMP_PROBE
++	dt_prop_u32(&w, "smp-diagnostic-no-drivers", 1);
++#endif
+ 	/* the time now, by the firmware's clock (the kernel has no real-time clock driver) */
+ 	uint64_t epoch = firmware_epoch();
+ 	if (epoch != 0) {
+@@ -3361,20 +3296,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
+ 	 */
+ 	uint64_t cpu_mpidr[8] = { kernel_mpidr };
+-	int cpu_count = 1, boot_core = (int)(kernel_mpidr >> plat->core_shift);
++	int cpu_count = 1, boot_core = loader_cpu_index(plat->cpu_affinity, plat->cores, plat->core_shift, kernel_mpidr);
++	if (!loader_cpu_topology_valid(plat->cpu_affinity, plat->cores, plat->core_shift) || boot_core < 0) {
++		print("invalid CPU topology; kernel not started\n");
++		return 0;
++	}
+ 
+ 	if (more_cores) {
+ 		for (int distance = 1; distance < plat->cores; distance++) {
+ 			for (int side = 0; side < 2; side++) {
+ 				int core = side == 0 ? boot_core + distance : boot_core - distance;
+-				uint64_t mpidr = (uint64_t)core << plat->core_shift;
++				uint64_t mpidr;
+ 				int64_t state;
+ 
+-				if (core < 0 || core >= plat->cores || mpidr == this_mpidr) {
++				if (!loader_cpu_mpidr(plat->cpu_affinity, plat->cores, plat->core_shift, core, &mpidr) || mpidr == this_mpidr) {
+ 					continue;
+ 				}
+ 				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
+-				if (state == 1 || state == PSCI_NOT_SUPPORTED) {
++				if (state == 1 || (!plat->require_psci_off && state == PSCI_NOT_SUPPORTED)) {
+ 					cpu_mpidr[cpu_count++] = mpidr;
+ 				} else if (state >= 0) {
+ 					print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
+@@ -3403,7 +3342,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		dt_prop_u64(&w, "bus-frequency", 100000000ULL);
+ 		dt_prop_u64(&w, "memory-frequency", 100000000ULL);
+ 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
+-		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
++		int physical_index = loader_cpu_index(plat->cpu_affinity, plat->cores, plat->core_shift, cpu_mpidr[i]);
++		if (physical_index >= 0 && (plat->small_cores & (1u << physical_index))) {
+ 			dt_prop_u32(&w, "small-core", 1);
+ 		}
+ 		dt_end(&w);
+@@ -3428,8 +3368,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	dt_begin(&w, "gic");
+ 	dt_prop_str(&w, "device_type", "interrupt-controller");
+ 	dt_prop_str(&w, "compatible", "arm,gic-v3");
+-	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base, 0x100000 };
++	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base,
++	    plat->gic_redist_size ? plat->gic_redist_size : 0x100000 };
+ 	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
++	if (plat->gic_redist_stride) dt_prop_u64(&w, "redistributor-stride", plat->gic_redist_stride);
+ 	dt_end(&w);
+ 	if (plat->uart != 0) {
+ 		dt_begin(&w, "uart0");
+@@ -3542,6 +3484,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	/* ... and its other cores should all be off again: the next kernel cannot start one that is not */
+ 	for (int i = 1; i < cpu_count; i++) {
+ 		int64_t state = psci_call(PSCI_AFFINITY_INFO, cpu_mpidr[i], 0, 0);
++		if (plat->require_psci_off && state != 1) {
++			print("ACE6 SMP RETURN BLOCKED: core %x state=%d; hardware restart required\n", cpu_mpidr[i], (uint64_t)state);
++			for (;;) __asm__ volatile ("wfi");
++		}
++		if (plat->require_psci_off) print("ACE6 SMP LOADER OFF VERIFIED: MPIDR=%x\n", cpu_mpidr[i]);
+ 
+ 		if (state != 1 && state != PSCI_NOT_SUPPORTED) {
+ 			print("THE KERNEL LEFT CORE %x RUNNING (the firmware says %d): restart before running another\n", cpu_mpidr[i],
+@@ -3594,6 +3541,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 			set_result("returned", klog_len, 0);
+ 		}
+ 	}
++#ifdef HAKIOS_ACE6_EARLY
++	if (!ace6_return_log_valid((uint64_t)(uintptr_t)klog, klog_len, win_base, win_size)) {
++		print("Returned log outside owned kernel window; rejected\n");
++		return 0;
++	}
++#endif
+ 	write_logs(klog, klog_len);
+ 	return 1;
+ }
+@@ -4178,6 +4131,7 @@ ramfb_phone_screen(void)
+  * Only the kernel and a root image that fits in the payload come this way; the big Darwin system image does not
+  * (docs/uefi-boot.md says what does).
+  */
++#ifndef HAKIOS_ACE6_EARLY
+ static uint64_t volume_payload_bytes;           /* 0: nothing was read; else the payload's size */
+ static const char *volume_payload_note;         /* why not, if it was looked for */
+ 
+@@ -4308,6 +4262,13 @@ print_banner(void)
+ 	print("\n");
+ }
+ 
++#endif
++
++#ifdef HAKIOS_ACE6_FULL_USERLAND
++#include "../devices/ace6/full-boot-entry.h"
++#elif defined(HAKIOS_ACE6_EARLY)
++#include "../devices/ace6/early-loader-entry.h"
++#else
+ efi_status EFIAPI
+ efi_main(efi_handle image, efi_system_table *st)
+ {
+@@ -4368,3 +4329,4 @@ efi_main(efi_handle image, efi_system_table *st)
+ 	reboot();
+ 	return 0;
+ }
++#endif

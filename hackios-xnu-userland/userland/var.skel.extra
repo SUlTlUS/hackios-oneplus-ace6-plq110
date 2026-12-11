@@ -1,0 +1,31 @@
+# Lines added to the data volume template on top of the image's own (etc/var.skel), read by build.sh
+# when it writes the skeleton and by tools/k90auto/package.py when it checks the packaged copy. One
+# file, two readers: installd needs MobileInstallation before it can write install records, and
+# SpringBoard reads its layout from SpringBoard. The two under /private/var/empty give iconservicesagent (user
+# _iconservices, uid 276, home /var/empty) the folder Metal's shader cache looks for under its home.
+# /private/var/empty itself is in the image's template, and no line here may repeat one of the template's
+# directories (package.py refuses it). init (src/boot/init_mount.inc) makes a d line's directory with its
+# mode and owner when it is missing and leaves an existing one as it is; it stops at the first directory
+# it cannot make (its parent is missing), so a parent comes before its children. An f line copies the
+# image's file (last field) when the target is missing and keeps an existing one. Application and
+# AppGroup child paths are created by MobileContainerManager from bundle identifiers at launch.
+# The last three lines give CommCenter (user _wireless, uid 25, home /var/wireless, whose Library is in
+# the template) the baseband manager's by-host preferences, which userland/mkbbfw.py --prefs writes
+# into the image's etc/ (BBUpdater's debug arguments).
+d	755	501	501	/private/var/mobile/Library/MobileInstallation
+d	755	501	501	/private/var/mobile/Library/SpringBoard
+d	755	0	0	/private/var/empty/Library
+d	755	276	276	/private/var/empty/Library/Caches
+d	755	501	501	/private/var/mobile/Containers/Data/Application
+d	755	501	501	/private/var/mobile/Containers/Shared/AppGroup
+d	755	501	501	/private/var/mobile/Library/SafariSafeBrowsing
+d	755	501	501	/private/var/mobile/Library/SyncedPreferences
+d	755	205	205	/private/var/db/locationd
+d	755	501	501	/private/var/mobile/Library/Location
+d	777	0	0	/private/var/db/annibale-aircache
+d	777	0	0	/private/var/db/annibale-ir3cache
+d	777	0	0	/private/var/db/annibale-nircache
+d	777	0	0	/private/var/db/annibale-pipeharvest
+d	755	25	25	/private/var/wireless/Library/Preferences
+d	755	25	25	/private/var/wireless/Library/Preferences/ByHost
+f	600	25	25	/private/var/wireless/Library/Preferences/ByHost/com.apple.AppleBasebandManager..plist	/etc/com.apple.AppleBasebandManager.plist

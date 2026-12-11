@@ -1,0 +1,62 @@
+{
+  "version": 271,
+  "date": "2026-11-21",
+  "target": "OnePlus Ace 6 (PLQ110), SM8750, Adreno 830",
+  "source_inputs": {
+    "hakios": "63fc2b4633bac3af8e57dadab9f5a8d4cb940438",
+    "xnu": "8796.121.2"
+  },
+  "kernel_sha256": "777e40819b5cfa2002302349a7596b63aecbd951e0c5dbf8723f34a5dc5802d2",
+  "frame_timing": {
+    "frame_budget_us": 16600,
+    "measured_interval": "earliest fresh tracked Metal command buffer creation to framebuffer write completion",
+    "earlier_compositor_work_measured": false,
+    "panel_presentation_measured": false,
+    "entire_frame_budget_qualified": false,
+    "known_budget_misses": 321,
+    "observed_interval_below_budget": 41,
+    "observed_interval": {
+      "count": 362,
+      "median_us": 71058.0,
+      "p95_us": 115223,
+      "max_us": 386475
+    },
+    "commit_to_ready_interval": {
+      "count": 362,
+      "median_us": 53594.5,
+      "p95_us": 86806,
+      "max_us": 128968
+    },
+    "ready_to_framebuffer_interval": {
+      "count": 362,
+      "median_us": 2266.0,
+      "p95_us": 15372,
+      "max_us": 22459
+    }
+  },
+  "gpu_submissions_completed": 730,
+  "gpu_submission_errors": 2,
+  "compositor_crashes": 2,
+  "device_lost_observed": true,
+  "allocation_pressure": {
+    "count": 27,
+    "by_path": {
+      "sparse-va": 2,
+      "bo-va": 25
+    },
+    "window_bytes": 268435456,
+    "largest_request": 41943040,
+    "smallest_contiguous_gap": 4194304
+  },
+  "android_restoration": {
+    "boot_completed": true,
+    "original_slot": "a",
+    "root": true,
+    "adsp_running": true,
+    "pmic_bound": true
+  },
+  "normal_return": true,
+  "return_cleanup": true,
+  "flash_commands": 0,
+  "slot_changes": 0
+}

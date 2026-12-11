@@ -1,0 +1,44 @@
+# 备份/运行产物不进 git
+ace6-backup/
+annibale-backup/
+out/
+.DS_Store
+.agents/
+__pycache__/
+.pytest_cache/
+*.log
+logs
+logs-fetch.log
+tools/qemu-efi/*.fd
+
+# Agent 协作过程生成的本地测试脚手架与报告（不入库）
+/PROJECT.md
+/TEST_INFRA.md
+/TEST_READY.md
+/report.json
+/report.xml
+/tests/
+
+# 本地凭据与环境变量配置
+.env
+.env.*
+*.env
+
+# 本地调试截图、日志摘录和转储；文字结论保存在 Markdown 文档中
+/docs/progress/evidence/
+/docs/analysis/data/*-debug.txt
+/docs/analysis/local/
+
+# 子模块工作树里的构建产物（父仓库本不跟踪子模块内容，列在这里只为直观）
+hackios-xnu-kernel/out/
+hackios-xnu-kernel/logs/
+hackios-xnu-kernel/xnu-src/
+hackios-xnu-kernel/Mu-Silicium/
+hackios-xnu-kernel/userland/*.apfs
+hackios-xnu-kernel/qemu/ram.img
+hackios-xnu-userland/userland/*.apfs
+hackios-xnu-kernel/xnu-annibale.img
+/fw/wifi-mac.txt
+
+# 本地分析中间产物与临时脚本工作区（结论入 Markdown，原始产物不进 git）
+/scratch/

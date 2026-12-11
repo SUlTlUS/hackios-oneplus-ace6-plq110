@@ -1,0 +1,32 @@
+diff --git a/iokit/conf/files b/iokit/conf/files
+index c72c690d7c74..b91083851d1b 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -80,12 +80,27 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+ 
+ iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
++iokit/Kernel/GenericARMPE.cpp			optional iokitcpp
++iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
++iokit/Kernel/MiniM2Scaler.cpp			optional iokitcpp
++iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
++iokit/Kernel/MiniAppleARMBacklight.cpp		optional iokitcpp
++iokit/Kernel/AnnibaleGPU.cpp				optional iokitcpp
++iokit/Kernel/AnnibaleWLAN.cpp			optional iokitcpp
++iokit/Kernel/AnnibaleBT.cpp				optional iokitcpp
++iokit/Kernel/AnnibaleBattery.cpp			optional iokitcpp
++iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
++iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
++iokit/Kernel/AnnibaleNVRAM.cpp			optional iokitcpp
++iokit/Kernel/AnnibaleSMC.cpp				optional iokitcpp
++iokit/Kernel/AnnibaleBaseband.cpp			optional iokitcpp
+ iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
+ 
+ iokit/Kernel/IOCPU.cpp					optional iokitcpp
+ iokit/Kernel/IOPlatformActions.cpp			optional iokitcpp
+ 
+ iokit/Kernel/IONVRAM.cpp				optional iokitcpp
++iokit/Families/IONVRAM/IONVRAMController.cpp	optional iokitcpp
+ 
+ iokit/Kernel/IOExtensiblePaniclog.cpp   optional iokitcpp
+ 

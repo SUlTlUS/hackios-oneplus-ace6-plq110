@@ -1,0 +1,131 @@
+--- a/osfmk/arm64/gic_v3_irq.c
++++ b/osfmk/arm64/gic_v3_irq.c
+@@ -136,6 +136,11 @@
+ 	*(volatile uint32_t *)addr = value;
+ }
+ 
++#if defined(PLQ110_EBS_PPI27_ONLY)
++static void gic_irq_handler(void *, void *, void *, int);
++#include "irq-handoff.c"
++#endif
++
+ static void
+ gic_mask(uint32_t intid)
+ {
+@@ -165,12 +170,18 @@
+ void
+ gic_v3_irq_signal(uint32_t phys_id)
+ {
++#if defined(PLQ110_EBS_PPI27_ONLY)
++	plq_stop(PLQ_UNOWNED_SGI,phys_id);
++#endif
+ 	gic_send_sgi(phys_id, GIC_SGI_SIGNAL);
+ }
+ 
+ void
+ gic_v3_irq_signal_stop(uint32_t phys_id)
+ {
++#if defined(PLQ110_EBS_PPI27_ONLY)
++	plq_stop(PLQ_UNOWNED_SGI,phys_id);
++#endif
+ 	gic_send_sgi(phys_id, GIC_SGI_STOP);
+ }
+ 
+@@ -205,6 +216,9 @@
+ void
+ gic_v3_spi_mask(uint32_t intid)
+ {
++#if defined(PLQ110_EBS_PPI27_ONLY)
++	plq_stop(PLQ_UNOWNED_SPI,intid);
++#endif
+ 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
+ 		gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
+ 		gic_distributor_settle();
+@@ -214,6 +228,9 @@
+ void
+ gic_v3_spi_unmask(uint32_t intid)
+ {
++#if defined(PLQ110_EBS_PPI27_ONLY)
++	plq_stop(PLQ_UNOWNED_SPI,intid);
++#endif
+ 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
+ 		gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
+ 	}
+@@ -228,6 +245,9 @@
+ kern_return_t
+ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
+ {
++#if defined(PLQ110_EBS_PPI27_ONLY)
++	return KERN_NOT_SUPPORTED;
++#endif
+ 	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
+ 	struct gic_spi *slot = NULL;
+ 	uint32_t config;
+@@ -274,6 +294,9 @@
+ void
+ gic_v3_spi_detach(uint32_t intid)
+ {
++#if defined(PLQ110_EBS_PPI27_ONLY)
++	plq_stop(PLQ_UNOWNED_SPI,intid);
++#endif
+ 	gic_v3_spi_mask(intid);
+ 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
+ 		gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));
+@@ -438,6 +461,10 @@
+ static void
+ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub, __unused int source)
+ {
++#if defined(PLQ110_EBS_PPI27_ONLY)
++	plq_timer_irq();
++	return;
++#endif
+ 	int cpu = cpu_number();
+ 
+ 	gic_prof_sample(cpu);
+@@ -485,6 +512,10 @@
+ void
+ gic_v3_irq_quiesce(void)
+ {
++#if defined(PLQ110_EBS_PPI27_ONLY)
++	if (plq_ready) plq_stop(PLQ_CPU_OFF,1);
++	return;
++#endif
+ 	int cpu;
+ 
+ 	if (gicd_base == 0) {
+@@ -518,6 +549,9 @@
+ void
+ gic_v3_irq_cpu_shutdown(void)
+ {
++#if defined(PLQ110_EBS_PPI27_ONLY)
++	plq_stop(PLQ_CPU_OFF,0);
++#endif
+ 	vm_offset_t gicr;
+ 
+ 	if (gicd_base == 0) {
+@@ -575,6 +609,14 @@
+ 		uint64_t const *reg = prop;
+ 		vm_offset_t soc_base = pe_arm_get_soc_base_phys();
+ 
++#if defined(PLQ110_EBS_PPI27_ONLY)
++        if (loader_stub_slot[0]!=0x545352444c554e58ULL || loader_stub_slot[1] ||
++            loader_stub_slot[2]!=PLQ_EBS_TOKEN || loader_stub_slot[3]!=0x18fc000000ULL)
++            plq_stop(PLQ_BAD_HANDOFF,loader_stub_slot[2]);
++        if (prop_size!=4*sizeof(uint64_t) || soc_base>0x16000000ULL ||
++            reg[0]!=0x16000000ULL-soc_base || reg[1]!=0x10000 ||
++            reg[2]!=0x16080000ULL-soc_base || reg[3]!=0x200000) plq_stop(PLQ_DT,prop_size);
++#endif
+ 		simple_lock_init(&gic_spi_lock, 0);
+ 		gicd_base = ml_io_map(soc_base + reg[0], reg[1]);
+ 		gicr_base = ml_io_map(soc_base + reg[2], reg[3]);
+@@ -596,6 +638,10 @@
+ 		return;
+ 	}
+ 
++#if defined(PLQ110_EBS_PPI27_ONLY)
++        plq_cpu_init(cpu);
++        return;
++#endif
+ 	/* System-register CPU interface */
+ 	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
+ 	__builtin_arm_isb(ISB_SY);

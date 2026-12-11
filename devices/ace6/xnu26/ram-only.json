@@ -1,0 +1,24 @@
+{
+  "xnu_commit": "ac9718fb1af618d5ce8678d0dc6e8a58f252216f",
+  "port_commit": "d6ad68b5ccc018ff95178a6fac2816ddcb197224",
+  "existing_board_source_sha256": "621c9c1ac01f99e7b25f57c3d3a796bbc0d366615f8c61b453150d2260687a08",
+  "patch_sha256": "17d167e019974bd30f2c2ae582b4c790f1e0f27abfea18c8701befc6c8529654",
+  "files": {
+    "bsd/kern/bsd_init.c": {
+      "old": "79132a6cceb1f66567e99c32509e4696681abd9506388bde942becc286ab21af",
+      "new": "7340ca33ce2df85ddbdf78c1e9bd44aa1357e519bd0a74ffbc40c2696f595982"
+    },
+    "bsd/dev/annibale/annibale_ufs.c": {
+      "old": "87d2e0c1ed22d64e74305e082c479e6f050d533282efb50c1855621a65bab65e",
+      "new": "63cad0e7e4db1f021625483d961a258bbdfb526d6bfeffd1a23638067a567d7f"
+    },
+    "osfmk/arm64/loader_return.c": {
+      "old": "ea14071233ac9d7a530cd3b2ec0605b439e31af8fe99b863c54689d2d76d9c36",
+      "new": "d910e88d8c6a1726363bcf58f8e44501917fca90942cef4fc28f878ca6be640d"
+    },
+    "osfmk/arm64/machine_routines.c": {
+      "old": "052a46647acf09928e0d23c43c3f4526198e64d32d61422224dc49404ddf19b7",
+      "new": "53441cc25e3023ca865e36d7317d9f819a8c1c6f56ad7155bb94d9bf7f08e5d9"
+    }
+  }
+}
