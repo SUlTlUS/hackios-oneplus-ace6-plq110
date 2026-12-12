@@ -189,7 +189,11 @@ def sources(allow_dirty: bool) -> dict[str, str]:
         ("hackios-xnu-userland", U),
     ):
         if not (path / ".git").exists():
-            commits[name] = "untracked"
+            tracked = subprocess.run(["git", "-C", str(REPO), "ls-files", "--", name],
+                                     check=True, capture_output=True, text=True).stdout.strip()
+            if not tracked:
+                raise SystemExit(f"{name} is neither a repository nor tracked by the workspace")
+            commits[name] = "workspace:" + commits["workspace"]
             continue
         rev = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"],
                              check=True, capture_output=True, text=True).stdout.strip()

@@ -13,7 +13,9 @@ elif command -v 7z >/dev/null 2>&1; then seven=7z
 else echo '7-Zip with APFS support is required on PATH' >&2; exit 1
 fi
 mounts=$(mktemp -d "${TMPDIR:-/tmp}/ace6-ios-ro.XXXXXX")
+listing=
 cleanup() {
+    if [ -n "$listing" ] && [ -f "$listing" ]; then rm -f "$listing"; fi
     for name in appos systemos os; do
         hdiutil detach -quiet "$mounts/$name" 2>/dev/null || true
         rmdir "$mounts/$name" 2>/dev/null || true
@@ -25,8 +27,7 @@ for name in os systemos appos; do
     mkdir "$mounts/$name"
     hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mounts/$name" "$ACE6_IPSW_DIR/$name.dmg" >/dev/null
 done
-mkdir -p out/ace6/inputs
-listing=$(mktemp out/ace6/inputs/rootfs-listing.XXXXXX)
+listing=$(mktemp "$mounts/rootfs-listing.XXXXXX")
 "$seven" l -slt "$ACE6_IPSW_DIR/os.dmg" > "$listing"
 export ACE6_IPSW_DIR
 export ACE6_IOS_OS_ROOT="$mounts/os"
