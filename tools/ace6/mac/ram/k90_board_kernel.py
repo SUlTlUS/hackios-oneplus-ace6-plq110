@@ -2019,6 +2019,7 @@ uw_probe_id(uint16_t *out_id)
             bat_src,
             'extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);',
             'extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);\n'
+            'extern boolean_t ml_set_interrupts_enabled(boolean_t enable);\n'
             'extern bool plq110_board_profile(void);\n'
             '/* Ace 6 Qualcomm standard qcom_battmgr (24B pmic_glink owner 0x800a) state */\n'
             'struct plq_bm_req {\n'
@@ -2209,6 +2210,33 @@ uw_probe_id(uint16_t *out_id)
         bat_src = resident.one(
             bat_src,
             'static bool\n'
+            'clock_high(void)\n'
+            '{\n'
+            '\tline(SCL, true);\n'
+            '\t/* The gauge may stretch SCL for 40.08 ms during its own flash update. */\n'
+            '\tfor (unsigned i = 0; i < 10000; i++) {\n'
+            '\t\tif (rd(SCL, 4) & 1) { return true; }\n'
+            '\t\tpause_bus();\n'
+            '\t}\n'
+            '\tbus_ok = false;\n'
+            '\treturn false;\n'
+            '}',
+            'static bool\n'
+            'clock_high(void)\n'
+            '{\n'
+            '\tline(SCL, true);\n'
+            '\t/* Bound SCL stretch wait to ~2 ms while local interrupts are masked for atomic word reads. */\n'
+            '\tfor (unsigned i = 0; i < 400; i++) {\n'
+            '\t\tif (rd(SCL, 4) & 1) { return true; }\n'
+            '\t\tpause_bus();\n'
+            '\t}\n'
+            '\tbus_ok = false;\n'
+            '\treturn false;\n'
+            '}',
+        )
+        bat_src = resident.one(
+            bat_src,
+            'static bool\n'
             'gauge_word(uint8_t reg, uint16_t *value)\n'
             '{\n'
             '\tif (!read_word(reg, value)) {\n'
@@ -2223,12 +2251,15 @@ uw_probe_id(uint16_t *out_id)
             'static bool\n'
             'gauge_word(uint8_t reg, uint16_t *value)\n'
             '{\n'
-            '\t/* Ace 6 SN28Z729 requires ~100 us bus-free turnaround between commands; retry transient NACK/0xffff. */\n'
+            '\t/* Ace 6 SN28Z729 requires ~100 us bus-free turnaround between commands; mask IRQs per word. */\n'
             '\tfor (unsigned attempt = 0; attempt < 3u; attempt++) {\n'
             '\t\tif (attempt > 0u) {\n'
             '\t\t\tdelay_for_interval(200, NSEC_PER_USEC);\n'
             '\t\t}\n'
-            '\t\tif (!read_word(reg, value)) {\n'
+            '\t\tboolean_t intr = ml_set_interrupts_enabled(FALSE);\n'
+            '\t\tbool ok = read_word(reg, value);\n'
+            '\t\tml_set_interrupts_enabled(intr);\n'
+            '\t\tif (!ok) {\n'
             '\t\t\tcontinue;\n'
             '\t\t}\n'
             '\t\tdelay_for_interval(100, NSEC_PER_USEC);\n'
@@ -3014,6 +3045,18 @@ ace6_cam_v57_patch_dict(IORegistryEntry *entry, OSDictionary *dict)
         old_iouc = str(witness.DB.parent / 'iokit/DEVELOPMENT/IOUserClient.cpo')
         e.require(lines.count(old_iouc) == 1, 'legacy IOUserClient.cpo missing from kernel')
         lines[lines.index(old_iouc)] = str(out / 'IOUserClient.cpo')
+
+        surf_rel = Path('iokit/Kernel/MiniIOSurface.cpp')
+        surf_orig, surf_cwd, surf_args = launchd._recipe(db, cc, surf_rel, witness.DB.parent / 'iokit/DEVELOPMENT')
+        surf_cmd = list(surf_args)
+        surf_cmd[surf_cmd.index(surf_orig)] = str(witness.SOURCE / surf_rel)
+        surf_cmd[surf_cmd.index('-o') + 1] = str(out / 'MiniIOSurface.cpo')
+        surf_cmd += ['-iquote', str((witness.SOURCE / surf_rel).parent),
+                     '-ffile-prefix-map=' + str(witness.SOURCE) + '=/PLQ110-K90']
+        entry.ck.run_logged(surf_cmd, surf_cwd, env, out / 'MiniIOSurface.cpo.log')
+        surf_matches = [i for i, p in enumerate(lines) if Path(p).name == 'MiniIOSurface.cpo']
+        e.require(len(surf_matches) == 1, 'legacy MiniIOSurface.cpo missing or ambiguous in kernel')
+        lines[surf_matches[0]] = str(out / 'MiniIOSurface.cpo')
 
         vfs_rel = Path('bsd/vfs/vfs_lookup.c')
         vfs_dir = out / 'src/bsd/vfs'

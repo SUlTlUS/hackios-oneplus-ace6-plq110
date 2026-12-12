@@ -259,11 +259,13 @@ FEEDER_HARNESS = r'''
 
 #define PERIOD_FRAMES 960
 #define QUIET_PERIODS 250
+#define STALL_TIMEOUT_MS 500u
+#define MAX_STALL_RECOVERIES 4u
 #define SLOTS 8
 #define IN_FLIGHT 4
 #define RING_FRAMES 32768u
 #define RING_MASK (RING_FRAMES-1u)
-#define NSEC_PER_MSEC 1000000
+#define NSEC_PER_MSEC 1000000ULL
 #define ANNIBALE_GUARD_SILENT 999
 #define THREAD_UNINT 0
 #define THREAD_AWAKENED 0
@@ -278,8 +280,12 @@ typedef void *event_t;
 
 static uint32_t ring_head = 960, ring_tail = 0;
 static uint32_t in_flight_mask = 0, reach_sent_count = 0, reach_done_count = 0;
-static uint32_t reach_sync_mode = 0;
+static uint32_t reach_sync_mode = 0, reach_recovery_count = 0;
 static bool reach_write_failed = false, reach_stream_active = false, locked = false;
+static uint64_t sim_now_ns = 0;
+static void clock_get_uptime(uint64_t *out) { *out = sim_now_ns; }
+static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *out) { *out = ticks; }
+static bool recover_audioreach_playback(void) { in_flight_mask = 0; return true; }
 
 #define CHANNELS 2u
 #define PERIOD_BYTES (PERIOD_FRAMES * CHANNELS * 2u)

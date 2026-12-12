@@ -33,6 +33,7 @@ kern_return_t psci_smp_start_cpu(int cpu);
 void psci_smp_cpu_running(void);
 void psci_smp_cpu_off(void) __dead2;
 void gic_v3_irq_signal(uint32_t phys_id);
+bool annibale_wifi_radio_address(uint8_t *address);
 }
 
 /*
@@ -221,11 +222,14 @@ GenericARMPE::probe(IOService * provider, SInt32 * score)
 static void
 publishWifiAddress(void)
 {
-	static const uint8_t address[6] = { 0x02, 0x72, 0x77, 0x00, 0x00, 0x01 };
+	static const uint8_t fallback[6] = { 0x02, 0x72, 0x77, 0x00, 0x00, 0x01 };
+	uint8_t address[6];
+	bool from_boot_arg = annibale_wifi_radio_address(address);
 	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
 
-	if (chosen != NULL && chosen->getProperty("mac-address-wifi0") == NULL) {
-		OSData * data = OSData::withBytes(address, sizeof(address));
+	if (chosen != NULL && (from_boot_arg || chosen->getProperty("mac-address-wifi0") == NULL)) {
+		const uint8_t * value = from_boot_arg ? address : fallback;
+		OSData * data = OSData::withBytes(value, sizeof(address));
 
 		if (data != NULL) {
 			chosen->setProperty("mac-address-wifi0", data);

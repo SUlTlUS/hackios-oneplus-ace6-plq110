@@ -334,11 +334,17 @@ AnnibaleBatteryReport(const void * state, unsigned size)
 		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
 	}
 	/* each change of charger or charging state, to tell a charger that drops out from one that stops charging */
-	static int32_t external = -1, status = -1;
+	static int32_t external = -1, status = -1, last_pct = -1;
+	int pct = (b->percent_hundredths + 50) / 100;
+	if (last_pct >= 0 && (pct - last_pct >= 5 || last_pct - pct >= 5)) {
+		IOLog("AnnibaleBattery: capacity jump %d%% -> %d%% (raw %d/%d mAh)\n", last_pct, pct,
+		    b->charge_uah / 1000, b->full_uah / 1000);
+	}
+	last_pct = pct;
 	if (b->external != external || b->status != status) {
 		external = b->external;
 		status = b->status;
-		IOLog("AnnibaleBattery: %d%%, %s, status %d, %d mA; USB type %d, %d mV, %d mA\n", (b->percent_hundredths + 50) / 100,
+		IOLog("AnnibaleBattery: %d%%, %s, status %d, %d mA; USB type %d, %d mV, %d mA\n", pct,
 		    b->external ? "on a charger" : "not on a charger", b->status, b->current_ua / 1000, b->usb_type,
 		    b->usb_voltage_uv / 1000, b->usb_current_ua / 1000);
 	}

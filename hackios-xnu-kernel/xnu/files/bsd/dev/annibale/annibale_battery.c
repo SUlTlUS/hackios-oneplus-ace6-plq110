@@ -976,9 +976,16 @@ sample(void)
 			return false;
 		}
 	}
+	int32_t rm_pct = values[5] > 0 ? (int32_t)((uint32_t)values[4] * 100u / (uint32_t)values[5]) : (int32_t)values[0];
+	int32_t soc_diff = rm_pct - (int32_t)values[0];
+	if (soc_diff < 0) {
+		soc_diff = -soc_diff;
+	}
 	if (values[0] > 100 || values[1] < 2500 || values[1] > 5000 ||
 	    (has_temperature && (values[3] < 2331 || values[3] > 3582)) ||
-	    values[4] > GAUGE_MAH_MAX || values[5] > GAUGE_MAH_MAX || values[6] > GAUGE_MAH_MAX) {
+	    values[4] > GAUGE_MAH_MAX || values[5] > GAUGE_MAH_MAX || values[6] > GAUGE_MAH_MAX ||
+	    (values[6] > 0 && (values[5] == 0 || values[5] < values[6] / 3 || values[5] > values[6] * 2)) ||
+	    (values[5] > 0 && (values[4] > values[5] + 200 || soc_diff > 10))) {
 		printf("battery: BQ27Z561 invalid sample: SOC=%u voltage=%u temperature=%u RM=%u FCC=%u DC=%u\n",
 		    values[0], values[1], values[3], values[4], values[5], values[6]);
 		return false;

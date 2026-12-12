@@ -216,6 +216,7 @@ struct glink_intent_pool {
 static struct glink_intent_pool glink_gpr_intents, glink_pmic_intents;
 static uint32_t glink_our_read_at, glink_our_write_at, glink_their_read_at, glink_their_write_at;
 static uint32_t glink_our_q, glink_their_q, glink_our_q_size, glink_their_q_size, glink_tx_write_pos;
+static uint64_t glink_last_rx_us;
 static uint32_t smp2p_our_val;
 
 static annibale_gpr_event_fn gpr_event_handler;
@@ -681,7 +682,9 @@ static void glink_poll_rx(void)
 		return;
 	}
 
+	bool rx_any = false;
 	while (r != w && r < glink_their_q_size && w < glink_their_q_size) {
+		rx_any = true;
 		uint32_t w0 = glink_q_read32(glink_their_q, glink_their_q_size, r);
 		uint32_t w1 = glink_q_read32(glink_their_q, glink_their_q_size, r + 4);
 		uint16_t cmd = (uint16_t)(w0 & 0xffffu), param = (uint16_t)(w0 >> 16);
@@ -889,6 +892,9 @@ static void glink_poll_rx(void)
 		smem_peek(glink_their_write_at, &w, 4);
 	}
 	lck_mtx_unlock(&glink_rx_lock);
+	if (rx_any) {
+		glink_last_rx_us = now_us();
+	}
 	if (ipcrtr_attach) {
 		say("SMEM GLINK IPCRTR up with ADSP (node %u, rcid=%u)\n", QRTR_NODE_ADSP, adsp_ipcrtr_their_cid);
 		annibale_qrtr_attach_node(QRTR_NODE_ADSP, adsp_qrtr_send);
@@ -1175,7 +1181,12 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 		glink_poll_rx();
 		adsp_fastrpc_thread_start();
 		annibale_tftp_poll(glink_poll_rx);
-		sleep_ms(annibale_audio_reach_is_active() ? 1 : (glink_gpr_our_cid == 0 ? 5 : 20));
+		uint64_t tnow = now_us();
+		if (glink_last_rx_us != 0 && tnow - glink_last_rx_us < 250000ULL) {
+			sleep_us(200);
+		} else {
+			sleep_ms(annibale_audio_reach_is_active() ? 1 : (glink_gpr_our_cid == 0 ? 5 : 20));
+		}
 	}
 }
 

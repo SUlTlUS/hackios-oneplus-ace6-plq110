@@ -626,6 +626,25 @@ int main(void)
         }
     }
 
+    // Case 8: Explicit unaligned IOSurfaceBytesPerRow (e.g. 1320*4 = 5280) on a non-wrapped surface
+    // must round up to MINISURF_ROW_ALIGN (5312) so Metal can bind the IOSurface as a texture.
+    {
+        OSDictionary *props = new OSDictionary();
+        props->setObject("IOSurfaceWidth", new OSNumber(1320));
+        props->setObject("IOSurfaceHeight", new OSNumber(2868));
+        props->setObject("IOSurfacePixelFormat", new OSNumber(FOURCC('B','G','R','A')));
+        props->setObject("IOSurfaceBytesPerRow", new OSNumber(5280));
+        props->setObject("IOSurfaceAllocSize", new OSNumber(5280u * 2868u));
+        IOReturn err = 0;
+        MiniIOSurface *s = surfaceCreate(props, &err);
+        assert(s != NULL && err == kIOReturnSuccess);
+        assert(s->info.bytesPerRow == 5312);
+        assert(s->planes[0].bytesPerRow == 5312);
+        assert(s->info.allocSize == 5312u * 2868u);
+        s->release();
+        props->release();
+    }
+
     puts("IOSurface allocation: non-wrapped clamping to alignUp(needed, PAGE_SIZE), size-only requests kept and wrapped pass-through passed");
     return 0;
 }

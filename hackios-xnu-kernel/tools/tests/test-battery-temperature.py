@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BATTERY = "xnu/files/bsd/dev/annibale/annibale_battery.c"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
-CASES = 40
+CASES = 41
 
 
 def function(source, name):
@@ -715,6 +715,14 @@ int main(int argc, char **argv) {
         check_charger(0, 2, 62, false, 2500, 3000);
         fake_now += NSEC_PER_SEC; replies = {};                              /* nothing answered: the last VBUS */
         check_charger(1, 3, 62, false);
+    } else if (which == 40) {
+        /* cross-register consistency rejects bit-shifted RM, FCC or RSOC while accepting valid 2S capacity ratios */
+        readings[3] = 3138; readings[6] = 3720;
+        readings[0] = 99; readings[4] = 1647; readings[5] = 3332; check_failure();   /* RM >> 1 */
+        readings[0] = 99; readings[4] = 3294; readings[5] = 1666; check_failure();   /* FCC >> 1 */
+        readings[0] = 49; readings[4] = 3294; readings[5] = 3332; check_failure();   /* RSOC >> 1 */
+        readings[0] = 99; readings[4] = 3294; readings[5] = 3332; check_sample(4065, 41);
+        assert(published.percent_hundredths == 10000);
     } else {
         /* the raw charge at the edges of the shown 99% and 100%, and what is published with it */
         assert(shown_percent(6092, 6397, 96) == 99 && shown_percent(6205, 6397, 97) == 99);

@@ -78,6 +78,8 @@ extern void annibale_audio_amp_status(const char *when);
 #define OP_GRAPH_OPEN           0x01001000u
 #define OP_GRAPH_PREPARE        0x01001001u
 #define OP_GRAPH_START          0x01001002u
+#define OP_GRAPH_STOP           0x01001003u
+#define OP_GRAPH_FLUSH          0x01001005u
 #define OP_SET_CFG              0x01001006u
 #define OP_MEM_MAP              0x0100100cu
 #define OP_MEM_MAP_DONE         0x02001001u
@@ -117,6 +119,8 @@ void annibale_audio_reach_init(void);
 #define RING_FRAMES             32768u          /* 32768 frames (~0.68 s) */
 #define RING_MASK               (RING_FRAMES - 1u)
 #define QUIET_PERIODS           (5u * RATE / PERIOD_FRAMES) /* 5 s silence threshold */
+#define STALL_TIMEOUT_MS        500u            /* 500 ms without OP_WRITE_DONE while in flight */
+#define MAX_STALL_RECOVERIES    4u              /* consecutive recoveries before stopping playback */
 
 static vm_offset_t smmu_vbase;
 static uint64_t buffer_pa;
@@ -130,6 +134,8 @@ static volatile uint32_t reach_done_count;
 static volatile uint32_t in_flight_mask;
 static volatile bool reach_write_failed;
 static volatile bool reach_stream_active;
+static volatile bool reach_recovering;
+static volatile uint32_t reach_recovery_count;
 static uint32_t reach_sync_mode;
 
 static int16_t *ring_storage;
@@ -544,6 +550,7 @@ wait_for_spf_ready(struct gpr_pkt *p)
 /* Build AudioReach APM Playback Graphs */
 static bool send_audio_period(uint32_t slot);
 static bool queue_audio_period_async(uint32_t slot);
+static bool recover_audioreach_playback(void);
 
 static bool
 build_audioreach_graphs(void)
@@ -670,8 +677,10 @@ build_audioreach_graphs(void)
 	uint32_t wait_iters = 0;
 	while (__atomic_load_n(&in_flight_mask, __ATOMIC_ACQUIRE) != 0) {
 		if (++wait_iters > 30) {
-			say("audioreach: waiting for warmup inflight timed out after 300 ms, clearing\n");
-			__atomic_store_n(&in_flight_mask, 0, __ATOMIC_RELEASE);
+			say("audioreach: waiting for warmup inflight timed out after 300 ms, recovering\n");
+			if (!recover_audioreach_playback()) {
+				return false;
+			}
 			break;
 		}
 		assert_wait_timeout((event_t)__DEVOLATILE(void *, &in_flight_mask), THREAD_UNINT, 10, NSEC_PER_MSEC);
@@ -726,6 +735,34 @@ extern bool annibale_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_
     const void *payload, uint32_t len);
 
 static bool
+recover_audioreach_playback(void)
+{
+	__atomic_store_n(&reach_recovering, true, __ATOMIC_RELEASE);
+	(void)annibale_audio_amp_power(false);
+
+	if (!gpr_graph_cmd(OP_GRAPH_STOP, SG_PLAY, "STOP SG_PLAY (recover)")) {
+		__atomic_store_n(&reach_recovering, false, __ATOMIC_RELEASE);
+		return false;
+	}
+	(void)gpr_graph_cmd(OP_GRAPH_FLUSH, SG_PLAY, "FLUSH SG_PLAY (recover)");
+	(void)gpr_graph_cmd(OP_GRAPH_STOP, SG_SPEAKER, "STOP SG_SPEAKER (recover)");
+
+	/* DSP has stopped SG_PLAY and released queued buffers; safe to reclaim slots now. */
+	lck_spin_lock(audio_spin_lock);
+	in_flight_mask = 0;
+	lck_spin_unlock(audio_spin_lock);
+
+	bool restarted =
+	    gpr_graph_cmd(OP_GRAPH_PREPARE, SG_SPEAKER, "PREPARE SG_SPEAKER (recover)") &&
+	    gpr_graph_cmd(OP_GRAPH_START, SG_SPEAKER, "START SG_SPEAKER (recover)") &&
+	    gpr_graph_cmd(OP_GRAPH_PREPARE, SG_PLAY, "PREPARE SG_PLAY (recover)") &&
+	    gpr_graph_cmd(OP_GRAPH_START, SG_PLAY, "START SG_PLAY (recover)");
+
+	__atomic_store_n(&reach_recovering, false, __ATOMIC_RELEASE);
+	return restarted;
+}
+
+static bool
 reach_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
     uint32_t token __unused, const void *payload, uint32_t len)
 {
@@ -735,17 +772,31 @@ reach_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
 	if (src_port != IID_PLAY_SHMEM || dst_port != OUR_PORT || opcode != OP_WRITE_DONE) {
 		return false;
 	}
+	bool recovering = __atomic_load_n(&reach_recovering, __ATOMIC_ACQUIRE);
 	if (payload == NULL || len < 32) {
-		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+		if (!recovering) {
+			__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+		}
 		thread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));
 		return true;
 	}
 	uint32_t words[8];
 	memcpy(words, payload, sizeof(words));
 	uint64_t done_addr = ((uint64_t)words[1] << 32) | words[0];
-	if (words[2] != map_handle || words[3] != 0 || words[7] != 0 ||
-	    done_addr < dsp_address || done_addr >= dsp_address + (uint64_t)SLOTS * PERIOD_BYTES ||
-	    ((done_addr - dsp_address) % PERIOD_BYTES) != 0) {
+	bool addr_ok = (words[2] == map_handle &&
+	    done_addr >= dsp_address && done_addr < dsp_address + (uint64_t)SLOTS * PERIOD_BYTES &&
+	    ((done_addr - dsp_address) % PERIOD_BYTES) == 0);
+	if (!addr_ok || words[3] != 0 || words[7] != 0) {
+		if (recovering) {
+			if (addr_ok) {
+				uint32_t slot = (uint32_t)((done_addr - dsp_address) / PERIOD_BYTES);
+				lck_spin_lock(audio_spin_lock);
+				in_flight_mask &= ~(1u << slot);
+				lck_spin_unlock(audio_spin_lock);
+			}
+			thread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));
+			return true;
+		}
 		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 		thread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));
 		return true;
@@ -853,6 +904,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	bool vol_muted = false;
 	bool graphs_built_on_hw = false;
 	bool report_drain = false;
+	uint32_t last_done = 0;
+	uint64_t stall_since_ns = 0;
+	uint32_t consecutive_recoveries = 0;
 
 	say("feeder thread running, waiting for LPASS ADSP GPR channel...\n");
 	for (unsigned wait = 0; wait < 240 && !annibale_adsp_gpr_ready(); wait++) {
@@ -887,15 +941,48 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			annibale_audio_amp_set_volume(vol_below, vol_muted);
 		}
 
-		uint32_t backlog = 0, inflight = 0, sent = 0, done = 0;
+		uint32_t backlog = 0, inflight = 0, sent = 0, done = 0, mask = 0;
 		bool slot_busy = false;
 		lck_spin_lock(audio_spin_lock);
 		backlog = ring_head - ring_tail;
-		inflight = (uint32_t)__builtin_popcount(in_flight_mask);
-		slot_busy = (in_flight_mask & (1u << (next % SLOTS))) != 0;
+		mask = in_flight_mask;
+		inflight = (uint32_t)__builtin_popcount(mask);
+		slot_busy = (mask & (1u << (next % SLOTS))) != 0;
 		sent = reach_sent_count;
 		done = reach_done_count;
 		lck_spin_unlock(audio_spin_lock);
+
+		if (done != last_done) {
+			last_done = done;
+			stall_since_ns = 0;
+			consecutive_recoveries = 0;
+		} else if (inflight == 0) {
+			stall_since_ns = 0;
+		} else {
+			uint64_t now_ticks = 0, now_ns = 0;
+			clock_get_uptime(&now_ticks);
+			absolutetime_to_nanoseconds(now_ticks, &now_ns);
+			if (stall_since_ns == 0) {
+				stall_since_ns = now_ns;
+			} else if (now_ns - stall_since_ns >= (uint64_t)STALL_TIMEOUT_MS * NSEC_PER_MSEC) {
+				if (consecutive_recoveries >= MAX_STALL_RECOVERIES || !recover_audioreach_playback()) {
+					__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+					__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
+					(void)annibale_audio_amp_power(false);
+					say("PCM stall recovery failed; playback stopped\n");
+					thread_terminate(current_thread());
+					return;
+				}
+				consecutive_recoveries++;
+				__atomic_add_fetch(&reach_recovery_count, 1u, __ATOMIC_RELAXED);
+				amp_powered = false;
+				quiet_count = QUIET_PERIODS;
+				amp_retry_cooldown = 0;
+				next = 0;
+				stall_since_ns = 0;
+				continue;
+			}
+		}
 
 		bool active = (backlog > 0) || (inflight > 0) || (amp_powered && quiet_count < QUIET_PERIODS);
 		__atomic_store_n(&reach_stream_active, active, __ATOMIC_RELAXED);

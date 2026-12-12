@@ -612,6 +612,15 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 			}
 			bpr = (uint32_t) row;
 		}
+	} else if (parent == NULL && wrapped == NULL && planeCount == 0 && (bpr & (MINISURF_ROW_ALIGN - 1)) != 0) {
+		/* Metal requires 64-byte row alignment when importing IOSurfaces as textures (e.g. 1320*4 = 5280 -> 5312). */
+		uint64_t row = alignUp(bpr, MINISURF_ROW_ALIGN);
+
+		if (row > MINISURF_MAX_ALLOC) {
+			s->release();
+			return NULL;
+		}
+		bpr = (uint32_t) row;
 	}
 	if (planeCount == 0) {
 		needed = (uint64_t) bpr * (((uint64_t) height + eh - 1) / eh);

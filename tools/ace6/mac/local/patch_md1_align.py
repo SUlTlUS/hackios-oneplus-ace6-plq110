@@ -302,7 +302,8 @@ def build_camv57_dylib(work: Path) -> bytes:
         "           strcmp(prog, \"mediaserverd\") == 0 ||\n"
         "           strcmp(prog, \"deferredmediad\") == 0 ||\n"
         "           strcmp(prog, \"Camera\") == 0 ||\n"
-        "           strcmp(prog, \"camera_avtest\") == 0;\n"
+        "           strcmp(prog, \"camera_avtest\") == 0 ||\n"
+        "           strcmp(prog, \"audiomxd\") == 0;\n"
         "}\n\n"
         "static void camv57_log(const char *msg) {\n"
         "    if (msg) write(2, msg, strlen(msg));\n"
@@ -700,7 +701,7 @@ def main():
 
     inj_p = root_dst / "etc/inject.conf"
     inj_txt = inj_p.read_text() if inj_p.is_file() else ""
-    camv57_line = "/annibale/lib/libannibale-camv57.dylib cameracaptured mediaserverd deferredmediad Camera camera_avtest\n"
+    camv57_line = "/annibale/lib/libannibale-camv57.dylib cameracaptured mediaserverd deferredmediad Camera camera_avtest audiomxd\n"
     if camv57_line not in inj_txt:
         inj_txt = camv57_line + inj_txt.lstrip("\n")
         inj_bytes = inj_txt.encode()
