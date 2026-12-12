@@ -79,7 +79,12 @@ def build(standalone=False, ath12k_obj=None):
     print(out, flush=True)
     env = dict(os.environ, ZERO_AR_DATE='1', TMPDIR=str(out / 'tmp'))
     with entry.ram.source_lock(witness.SOURCE):
-        recipes = entry.ck.named_recipes(witness.DB.parent)
+        obj_dir = witness.DB.parent
+        recipes = {
+            'compile_commands.json': (obj_dir / 'compile_commands.json').read_bytes(),
+            '.LDFLAGS': (obj_dir / '.LDFLAGS').read_bytes(),
+            entry.ck.ARCHIVES: (obj_dir / entry.ck.ARCHIVES).read_bytes(),
+        }
         db = json.loads(recipes['compile_commands.json'])
         cc = subprocess.check_output(['/usr/bin/xcrun', '--find', 'clang'], text=True).strip()
         orig, cwd, args = launchd._recipe(db, cc, SOURCE, witness.DB.parent / 'iokit/DEVELOPMENT')
@@ -91,10 +96,15 @@ def build(standalone=False, ath12k_obj=None):
             staged = (PLQ / 'src/iokit/Kernel/GenericARMPE.cpp').read_text()
             raw_lines = (BASE / 'os.filelist').read_text().splitlines()
             build_marker = '/out/ace6/mac-build/'
-            lines = [
-                str(e.BUILD / ln.split(build_marker, 1)[1]) if build_marker in ln else ln
-                for ln in raw_lines
-            ]
+            ksrc_marker = '/out/ace6/kernel-src/'
+            lines = []
+            for ln in raw_lines:
+                if build_marker in ln:
+                    lines.append(str(e.BUILD / ln.split(build_marker, 1)[1]))
+                elif ksrc_marker in ln and (e.ROOT / 'out/ace6/kernel-src').is_dir():
+                    lines.append(str(e.ROOT / 'out/ace6/kernel-src' / ln.split(ksrc_marker, 1)[1]))
+                else:
+                    lines.append(ln)
         upstream = (witness.SOURCE / SOURCE).read_text()
         marker = 'extern "C" {\nvoid hv_wdt_pet_NOW(void);'
         e.require(staged.count(marker) == upstream.count(marker) == 1, 'haltRestart anchor changed')
