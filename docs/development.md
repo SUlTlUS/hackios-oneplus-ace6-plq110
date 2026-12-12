@@ -42,7 +42,7 @@ bash hackios-xnu-kernel/xnu26/apply.sh "$XNU26_SRC"
 
 若本机已有先前构建好的 `xnu-12377.121.6` 源码树，可通过环境变量 `ACE6_KERNEL_SRC=/path/to/xnu-12377.121.6` 直接复用，无需重复下载与编译。
 
-> **当前过渡期说明**：`tools/ace6/mac/ram/k90_board_kernel.py` 目前仍以本地增量链接方式替换基线 `.o` 文件（依赖维护者工作区 `out/ace6/mac-build/` 下的 `k90-resident-kernel-*` 与 `launchd-kernel-*` 基线对象）。将 Ace 6 全部内核改动抽离为可直接打在全新 `xnu-12377.121.6` 源码树上的独立补丁脚本已列入[待办与候选](backlog/README.md)（`E1`）；普通体验用户无需源码编译，直接使用 Releases 预构建包即可。
+> **独立构建与增量构建**：完成上述基线初始化后，直接运行 `python3 tools/ace6/mac/ram/k90_board_kernel.py`（或显式加 `--standalone`）即可基于 `devices/ace6/xnu26/plq110-base.patch` 与 `devices/ace6/xnu26/k90-gpu/` 从零构建全部 44 个 Ace 6 目标文件并链接出 `mach.k90-board.bin`（可选 `--ath12k /path/to/ath12k.o` 链接 Wi-Fi 驱动，耗时约 20 秒）；维护者本地存在增量缓存时自动走 15 秒快速增量路径。普通体验用户无需源码编译，直接使用 Releases 预构建包即可。
 
 ## 4. 增量构建流水线
 

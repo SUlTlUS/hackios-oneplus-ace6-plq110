@@ -1,4 +1,5 @@
 """Build the Ace 6 board overlay for the resident K90 loader contract."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import tempfile
 import entry_kernel as entry
 import launchd_kernel as launchd
 import k90_resident_kernel as resident
+import plq110_standalone_base as standalone_base
 import userspace_evidence as e
 import userspace_evidence_witness as witness
 from verify import MachO
@@ -57,10 +59,13 @@ board_arg(const char *args, const char *wanted)
     return text
 
 
-def build():
+def build(standalone=False, ath12k_obj=None):
     os.umask(0o077)
-    e.require(resident.digest(BASE / 'mach.k90-plq110.bin') ==
-              'ea2c08b61df66a2c4a0f5dd54efd5cb8631861aa5ad1b7e5c29dcea92ea862cb', 'kernel baseline changed')
+    use_standalone = standalone or not ((BASE / 'mach.k90-plq110.bin').is_file() and (PLQ / 'src/iokit/Kernel/GenericARMPE.cpp').is_file())
+    if not use_standalone:
+        e.require(resident.digest(BASE / 'mach.k90-plq110.bin') ==
+                  'ea2c08b61df66a2c4a0f5dd54efd5cb8631861aa5ad1b7e5c29dcea92ea862cb', 'kernel baseline changed')
+    e.BUILD.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix='k90-board-kernel-', dir=e.BUILD))
     (out / 'tmp').mkdir()
     (out / 'src/iokit/Kernel').mkdir(parents=True, exist_ok=True)
@@ -71,12 +76,6 @@ def build():
     src = out / 'src/iokit/Kernel'
     board = board_overlay((entry.BOARD / 'plq110-launchd-board.inc').read_text())
     (src / 'plq110-board-platform.inc').write_text(board)
-    staged = (PLQ / 'src/iokit/Kernel/GenericARMPE.cpp').read_text()
-    upstream = (witness.SOURCE / SOURCE).read_text()
-    marker = 'extern "C" {\nvoid hv_wdt_pet_NOW(void);'
-    e.require(staged.count(marker) == upstream.count(marker) == 1, 'haltRestart anchor changed')
-    staged = staged[:staged.index(marker)] + upstream[upstream.index(marker):]
-    (src / 'GenericARMPE.cpp').write_text(staged)
     print(out, flush=True)
     env = dict(os.environ, ZERO_AR_DATE='1', TMPDIR=str(out / 'tmp'))
     with entry.ram.source_lock(witness.SOURCE):
@@ -84,13 +83,24 @@ def build():
         db = json.loads(recipes['compile_commands.json'])
         cc = subprocess.check_output(['/usr/bin/xcrun', '--find', 'clang'], text=True).strip()
         orig, cwd, args = launchd._recipe(db, cc, SOURCE, witness.DB.parent / 'iokit/DEVELOPMENT')
-        raw_lines = (BASE / 'os.filelist').read_text().splitlines()
-        build_marker = '/out/ace6/mac-build/'
-        lines = [
-            str(e.BUILD / ln.split(build_marker, 1)[1]) if build_marker in ln else ln
-            for ln in raw_lines
-        ]
-        old = str(PLQ / 'GenericARMPE.cpo')
+        if use_standalone:
+            lines, generic_arm_pe_src, anchors = standalone_base.build_base(out, db, cc, env, ath12k_obj=ath12k_obj)
+            staged = generic_arm_pe_src.read_text()
+        else:
+            anchors = {}
+            staged = (PLQ / 'src/iokit/Kernel/GenericARMPE.cpp').read_text()
+            raw_lines = (BASE / 'os.filelist').read_text().splitlines()
+            build_marker = '/out/ace6/mac-build/'
+            lines = [
+                str(e.BUILD / ln.split(build_marker, 1)[1]) if build_marker in ln else ln
+                for ln in raw_lines
+            ]
+        upstream = (witness.SOURCE / SOURCE).read_text()
+        marker = 'extern "C" {\nvoid hv_wdt_pet_NOW(void);'
+        e.require(staged.count(marker) == upstream.count(marker) == 1, 'haltRestart anchor changed')
+        staged = staged[:staged.index(marker)] + upstream[upstream.index(marker):]
+        (src / 'GenericARMPE.cpp').write_text(staged)
+        old = anchors.get('GenericARMPE.cpo', str(PLQ / 'GenericARMPE.cpo'))
         e.require(lines.count(old) == 1, 'board object missing from kernel')
         lines[lines.index(old)] = str(out / 'GenericARMPE.cpo')
 
@@ -100,7 +110,7 @@ def build():
         mr_cmd[mr_cmd.index(mr_orig)] = str(witness.SOURCE / mr_rel)
         mr_cmd[mr_cmd.index('-o') + 1] = str(out / 'machine_routines.o')
         entry.ck.run_logged(mr_cmd, mr_cwd, env, out / 'machine_routines.o.log')
-        old_mr = str(e.BUILD / 'userspace-os-rftt6wj7/machine_routines.o')
+        old_mr = anchors.get('machine_routines.o', str(e.BUILD / 'userspace-os-rftt6wj7/machine_routines.o'))
         e.require(lines.count(old_mr) == 1, 'legacy machine_routines object missing from kernel')
         lines[lines.index(old_mr)] = str(out / 'machine_routines.o')
 
@@ -115,7 +125,7 @@ def build():
                    '-iquote', str((witness.SOURCE / fb_rel).parent),
                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(fb_cmd, fb_cwd, env, out / 'MiniIOMobileFramebuffer.cpo.log')
-        old_fb = str(PLQ / 'MiniIOMobileFramebuffer.cpo')
+        old_fb = anchors.get('MiniIOMobileFramebuffer.cpo', str(PLQ / 'MiniIOMobileFramebuffer.cpo'))
         e.require(lines.count(old_fb) == 1, 'legacy MiniIOMobileFramebuffer object missing from kernel')
         lines[lines.index(old_fb)] = str(out / 'MiniIOMobileFramebuffer.cpo')
 
@@ -136,7 +146,7 @@ def build():
                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         pb_cmd += [f'-D{name}=plq_legacy_{name}' for name in resident.ALIAS]
         entry.ck.run_logged(pb_cmd, ufs_cwd, env, out / 'plq_board.o.log')
-        old_pb = str(BASE / 'plq_board.o')
+        old_pb = anchors.get('plq_board.o', str(BASE / 'plq_board.o'))
         e.require(lines.count(old_pb) == 1, 'legacy plq_board.o missing from kernel')
         lines[lines.index(old_pb)] = str(out / 'plq_board.o')
 
@@ -768,7 +778,7 @@ annibale_ufs_part_read(const char *part_name, uint64_t offset, void *buf, uint64
         ku_cmd += ['-Oz', '-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / resident.REL).parent),
                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(ku_cmd, ufs_cwd, env, out / 'k90_ufs.o.log')
-        old_ku = str(BASE / 'k90_ufs.o')
+        old_ku = anchors.get('annibale_ufs.o', str(BASE / 'k90_ufs.o'))
         e.require(lines.count(old_ku) == 1, 'legacy k90_ufs.o missing from kernel')
         lines[lines.index(old_ku)] = str(out / 'k90_ufs.o')
 
@@ -2306,7 +2316,7 @@ uw_probe_id(uint16_t *out_id)
         bat_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / bat_rel).parent),
                     '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(bat_cmd, bat_cwd, env, out / 'annibale_battery.o.log')
-        old_bat = str(PLQ / 'annibale_battery.o')
+        old_bat = anchors.get('annibale_battery.o', str(PLQ / 'annibale_battery.o'))
         e.require(lines.count(old_bat) == 1, 'legacy annibale_battery.o missing from kernel')
         lines[lines.index(old_bat)] = str(out / 'annibale_battery.o')
 
@@ -3060,7 +3070,7 @@ ace6_cam_v57_patch_dict(IORegistryEntry *entry, OSDictionary *dict)
         link = flags[:-1] + ['-Wl,-reproducible', '-Wl,-oso_prefix,.', '-filelist', str(out / 'os.filelist')]
         link += [str(witness.DB.parent / n) for n in
                  ('lastkerneldataconst.o', 'lastkernelconstructor.o', 'nonlto.o', 'version.o')]
-        md1 = int(entry.geometry(MachO(BASE / 'mach.k90-plq110.bin'))['root'], 16)
+        md1 = 0x908000000 if use_standalone else int(entry.geometry(MachO(BASE / 'mach.k90-plq110.bin'))['root'], 16)
         for attempt in range(4):
             cmd = list(args)
             cmd[cmd.index(orig)] = str(src / 'GenericARMPE.cpp')
@@ -3087,4 +3097,10 @@ ace6_cam_v57_patch_dict(IORegistryEntry *entry, OSDictionary *dict)
 
 
 if __name__ == '__main__':
-    build()
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--standalone', action='store_true',
+                    help='Build all 44 PLQ110 objects from upstream xnu-12377.121.6 without historical mac-build caches')
+    ap.add_argument('--ath12k', type=Path, default=None,
+                    help='Optional path to compiled ath12k.o (default: auto-detect)')
+    args = ap.parse_args()
+    build(standalone=args.standalone, ath12k_obj=args.ath12k)

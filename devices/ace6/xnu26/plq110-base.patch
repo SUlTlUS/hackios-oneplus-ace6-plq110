@@ -1,0 +1,1366 @@
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -417,11 +417,91 @@
+ }
+ 
+ 
++#if defined(PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC)
++#if !defined(__arm64__) || !defined(ANNIBALE_ARM64E_USERLAND)
++#error "The PLQ110 clock-return diagnostic requires its dedicated arm64 port build."
++#endif
++
++struct plq110_clock_geometry {
++	uint32_t line, ways, sets, bytes;
++};
++static uint64_t plq110_clock_saved_csselr;
++static uint32_t plq110_clock_csselr_live;
++
++void plq110_clock_restore_selector(void);
++
++__attribute__((noinline)) void
++plq110_clock_restore_selector(void)
++{
++	if (__atomic_load_n(&plq110_clock_csselr_live, __ATOMIC_ACQUIRE)) {
++		__builtin_arm_wsr64("CSSELR_EL1", plq110_clock_saved_csselr);
++		__asm__ volatile ("isb" ::: "memory");
++		__atomic_store_n(&plq110_clock_csselr_live, 0, __ATOMIC_RELEASE);
++	}
++}
++
++/* Only the boot CPU enters this path. The return path also restores a live selection. */
++static __attribute__((noinline)) int
++plq110_clock_geometry(unsigned selector, struct plq110_clock_geometry *g)
++{
++	uint64_t ccidx = (__builtin_arm_rsr64("ID_AA64MMFR2_EL1") >> 20) & 15;
++	if (ccidx > 1) {
++		return 0;
++	}
++	plq110_clock_saved_csselr = __builtin_arm_rsr64("CSSELR_EL1");
++	__atomic_store_n(&plq110_clock_csselr_live, 1, __ATOMIC_RELEASE);
++	__asm__ volatile ("msr CSSELR_EL1, %0\n isb" :: "r"((uint64_t)selector) : "memory");
++	uint64_t raw = __builtin_arm_rsr64("CCSIDR_EL1");
++	plq110_clock_restore_selector();
++	g->line = 16U << (raw & 7);
++	g->ways = 1 + ((raw >> 3) & (ccidx ? 0x1fffff : 0x3ff));
++	g->sets = 1 + (ccidx ? ((raw >> 32) & 0xffffff) : ((raw >> 13) & 0x7fff));
++	uint64_t count = (uint64_t)g->line * g->ways * g->sets;
++	if (count > 0xffffffffULL) {
++		return 0;
++	}
++	g->bytes = (uint32_t)count;
++	return 1;
++}
++
++static void
++plq110_clock_cache_info(cache_info_t *info, uint32_t clidr)
++{
++	unsigned l1 = clidr & 7, l2 = (clidr >> 3) & 7, l3 = (clidr >> 6) & 7;
++	struct plq110_clock_geometry d, i, outer;
++	if ((l1 != 3 && l1 != 4) || !plq110_clock_geometry(0, &d) ||
++	    (l1 == 3 && !plq110_clock_geometry(1, &i))) {
++		panic("plq110 diagnostic: unsupported L1 cache geometry");
++	}
++	info->c_unified = l1 == 4;
++	info->c_type = CACHE_UNKNOWN;
++	info->c_dsize = d.bytes;
++	info->c_isize = l1 == 4 ? d.bytes : i.bytes;
++	info->c_linesz = d.line;
++	info->c_assoc = d.ways;
++	info->c_inner_cache_size = d.bytes;
++	if (l3 == 4 || l2 == 2 || l2 == 4) {
++		if (!plq110_clock_geometry(l3 == 4 ? 4 : 2, &outer)) {
++			panic("plq110 diagnostic: unsupported outer cache geometry");
++		}
++		info->c_l2size = outer.bytes;
++		info->c_linesz = outer.line;
++		info->c_assoc = outer.ways;
++		vm_cache_geometry_colors = ((uint64_t)outer.sets * outer.line) / PAGE_SIZE;
++	} else {
++		info->c_l2size = 0;
++	}
++	info->c_bulksize_op = info->c_l2size;
++}
++#endif /* PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC */
++
+ void
+ do_cacheid(void)
+ {
+ 	arm_cache_clidr_info_t arm_cache_clidr_info;
++#if !defined(PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC)
+ 	arm_cache_ccsidr_info_t arm_cache_ccsidr_info;
++#endif
+ 
+ 	/*
+ 	 * We only need to parse cache geometry parameters once per cluster type.
+@@ -447,6 +527,9 @@
+ 		cpuid_cache_info_boot_cpu = cpuid_cache_info_p;
+ 	}
+ 
++#if defined(PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC)
++	plq110_clock_cache_info(cpuid_cache_info_p, arm_cache_clidr_info.value);
++#else
+ 	/* Select L1 data/unified cache */
+ 
+ 	machine_write_csselr(CSSELR_L1, CSSELR_DATA_UNIFIED);
+@@ -531,6 +614,8 @@
+ 		cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * c_linesz * c_assoc;
+ 	}
+ 
++#endif /* PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC */
++
+ 	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {
+ 		cpuid_cache_info_p->c_valid = true;
+ 	} else {
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2170,6 +2170,8 @@
+ 
+ 	flush_mmu_tlb();
+ 	kva_active = TRUE;
++	extern void plq110_entry_vm(uint64_t, uint64_t);
++	plq110_entry_vm(invalid_ttep, cpu_ttep);
+ 	// global table pointers may need to be different due to physical aperture remapping
+ 	cpu_tte = (tt_entry_t*)(phystokv(cpu_ttep));
+ 	invalid_tte = (tt_entry_t*)(phystokv(invalid_ttep));
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -1,3 +1,5 @@
++
++#include "plq110-bsd-screen.h"
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+@@ -536,7 +538,9 @@
+ 	scale_setup();
+ 
+ 	kernel_bootstrap_log("vm_mem_bootstrap");
++	plq110_panel_event(PLQ_STEP_VM_BOOTSTRAP,0);
+ 	vm_mem_bootstrap();
++	plq110_panel_event(PLQ_STEP_VM_READY,0);
+ 
+ 	machine_info.memory_size = (uint32_t)mem_size;
+ #if XNU_TARGET_OS_OSX
+@@ -603,6 +607,7 @@
+ 	mapping_free_prime();                                           /* Load up with temporary mapping blocks */
+ 
+ 	kernel_bootstrap_log("machine_init");
++	plq110_panel_event(PLQ_STEP_MACH_INIT,0);
+ 	machine_init();
+ 
+ 	kernel_bootstrap_log("thread_machine_init_template");
+@@ -715,6 +720,7 @@
+ 	 * Create the idle processor thread for the boot processor.
+ 	 */
+ 	idle_thread_create(processor, idle_thread);
++	plq110_panel_event(PLQ_BOOT_THREAD,0);
+ 
+ 	/*
+ 	 * N.B. Do not stick anything else
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -1,3 +1,4 @@
++#include "plq110-bsd-screen.h"
+ /*
+  * Copyright (c) 2007-2024 Apple Inc. All rights reserved.
+  *
+@@ -366,6 +367,8 @@
+ 	arm_slide_rebase_and_sign_image();
+ 
+ 	arm_static_if_init(args);
++	extern void plq110_entry_arm(void);
++	plq110_entry_arm();
+ 
+ 	/* If kernel integrity is supported, use a constant copy of the boot args. */
+ 	const_boot_args = *args;
+@@ -384,6 +387,9 @@
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
++	extern void plq110_progress_note(unsigned);
++	extern bool plq110_entry_bss(void);
++	if (plq110_entry_bss()) { plq110_progress_note(1); }
+ 	loader_checkpoint(11);
+ 
+ #if __arm64__
+@@ -595,6 +601,7 @@
+ 	pmap_first_pnum = (ppnum_t)atop(gDramBase);
+ 
+ 	arm_vm_init(xmaxmem, args);
++	plq110_progress_note(2);
+ 	loader_checkpoint(17);
+ 
+ 	if (debug_boot_arg) {
+@@ -669,14 +676,17 @@
+ 	PE_init_platform(TRUE, &BootCpuData);
+ 
+ 	/* Initialize the debug infrastructure system-wide and on the local core. */
++	plq110_panel_event(PLQ_STEP_CPU_DEBUG,0);
+ 	pe_arm_debug_init_early(&BootCpuData);
+ 
+ #if __arm64__
+ 	extern bool cpu_config_correct;
++	plq110_panel_event(PLQ_STEP_CPU_TOPOLOGY,0);
+ 	if (!cpu_config_correct) {
+ 		panic("The cpumask=N boot arg cannot be used together with cpus=N, and the boot CPU must be enabled");
+ 	}
+ 
++	plq110_panel_event(PLQ_STEP_CPU_MAP,0);
+ 	ml_map_cpu_pio();
+ 
+ #if APPLE_ARM64_ARCH_FAMILY
+@@ -685,18 +695,22 @@
+ 
+ #endif
+ 
++	plq110_panel_event(PLQ_STEP_CPU_TIMEBASE,0);
+ 	cpu_timebase_init(TRUE);
+ 
+ #if KPERF
+ 	/* kptimer_curcpu_up() must be called after cpu_timebase_init */
++	plq110_panel_event(PLQ_STEP_CPU_KPERF,0);
+ 	kptimer_curcpu_up();
+ #endif /* KPERF */
+ 
++	plq110_panel_event(PLQ_STEP_CPU_IRQ_SETUP,0);
+ 	PE_init_cpu();
+ #if __arm64__
+ 	apt_msg_init();
+ 	apt_msg_init_cpu();
+ #endif
++	plq110_panel_event(PLQ_STEP_CPU_FIQ,0);
+ 	fiq_context_init(TRUE);
+ 
+ 
+@@ -717,6 +731,7 @@
+ 	 */
+ 	__stack_chk_guard &= ~(0xFFULL << 8);
+ 	loader_checkpoint(21);
++	plq110_panel_event(PLQ_STEP_MACH_START,0);
+ 	machine_startup(args);
+ }
+ 
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1,3 +1,5 @@
++
++#include "plq110-bsd-screen.h"
+ /*
+  * Copyright (c) 2000-2021 Apple Inc. All rights reserved.
+  *
+@@ -493,9 +495,31 @@
+  * of the tro_ucred field so that the uthread structure can be
+  * used like any other.
+  */
++
++extern void plq110_progress_note(unsigned);
++extern void plq110_progress_show(void);
++
++extern dev_t mdevlookup(int devid);
++static __attribute__((noinline)) void
++plq110_progress_root(void)
++{
++    vnode_t root = vfs_rootvnode();
++    vnode_t dev;
++    mount_t mp;
++    dev_t md = mdevlookup(0);
++    bool ok = false;
++    if (root && md != NODEV && rootdev == md && strcmp(rootdevice,"md0") == 0 &&
++        (mp = vnode_mount(root)) != NULL && (dev = vfs_devvp(mp)) != NULLVP &&
++        vnode_specrdev(dev) == md && !strcmp(vfs_statfs(mp)->f_fstypename,"apfs") &&
++        (vfs_flags(mp) & (MNT_ROOTFS | MNT_RDONLY)) == (MNT_ROOTFS | MNT_RDONLY)) { ok = true; }
++    if (root) { vnode_put(root); }
++    if (ok) { plq110_panel_event(PLQ_APFS,0); plq110_progress_note(64); plq110_progress_show(); }
++}
++
+ void
+ bsd_init(void)
+ {
++	plq110_panel_event(PLQ_BSD,0);
+ 	struct uthread *ut;
+ 	vnode_t init_rootvnode = NULLVP;
+ 	struct proc_ro_data kernproc_ro_data = {
+@@ -518,6 +542,8 @@
+ #define bsd_init_kprintf(x, ...)
+ #endif
+ 
++	plq110_progress_note(16);
++	plq110_progress_show();
+ 	throttle_init();
+ 
+ 	printf(copyright);
+@@ -923,9 +949,12 @@
+ #endif
+ 
+ 		bsd_init_kprintf("vfs_mountroot\n");
++		plq110_panel_event(PLQ_MOUNT,0);
+ 		if (0 == (err = vfs_mountroot())) {
++			plq110_panel_event(PLQ_VFS,0);
+ 			break;
+ 		}
++		plq110_panel_event(PLQ_MOUNT_ERR,(unsigned)err);
+ 		rootdevice[0] = '\0';
+ #if CONFIG_NETBOOT
+ 		if (netboot) {
+@@ -949,7 +978,9 @@
+ 
+ 	bsd_init_kprintf("calling VFS_ROOT\n");
+ 	/* Get the vnode for '/'.  Set fdp->fd_fd.fd_cdir to reference it. */
+-	if (VFS_ROOT(mountlist.tqh_first, &init_rootvnode, vfs_context_kernel())) {
++	int plq_root_status=VFS_ROOT(mountlist.tqh_first, &init_rootvnode, vfs_context_kernel());
++	if (plq_root_status) {
++		plq110_panel_event(PLQ_ROOT_ERR,(unsigned)plq_root_status);
+ 		panic("bsd_init: cannot find root vnode: %s", PE_boot_args());
+ 	}
+ 	(void)vnode_ref(init_rootvnode);
+@@ -1023,6 +1054,7 @@
+ 
+ #endif /* CONFIG_IMAGEBOOT */
+ 
++	plq110_progress_root();
+ 	/* set initial time; all other resource data is  already zero'ed */
+ 	microtime_with_abstime(&kernproc->p_start, &kernproc->p_stats->ps_start);
+ 
+@@ -1031,15 +1063,9 @@
+ 		char mounthere[] = "/dev"; /* !const because of internal casting */
+ 
+ 		bsd_init_kprintf("calling devfs_kernel_mount\n");
+-		devfs_kernel_mount(mounthere);
+-		annibale_input_init();           /* /dev/annibale-touch */
+-		annibale_audio_init();           /* /dev/annibale-audio */
+-		annibale_virtio_blk_init();      /* /dev/rvblk0, a disk image of the host (QEMU) */
+-		annibale_sparse_init();          /* /dev/rsp0, part of an image too big to hold */
+-#if APFS
+-		/* mounts and walks /dev/rvblk0 once userland has /private/var up */
+-		annibale_apfs_check_init();
+-#endif
++		int devfs_status = devfs_kernel_mount(mounthere);
++		if (devfs_status) { printf("PLQ110 devfs mount failed (%d)\n", devfs_status); }
++        else { annibale_ufs_init(); }
+ 	}
+ #endif /* DEVFS */
+ 
+@@ -1176,7 +1202,14 @@
+ 	u_int32_t       flags;
+ 	kern_return_t   err;
+ 
++	plq110_panel_event(PLQ_FIND,0);
+ 	err = IOFindBSDRoot(rootdevice, sizeof(rootdevice), &rootdev, &flags);
++	plq110_panel_event(PLQ_FIND_RETURN,(unsigned)err);
++    if (!err && rootdev != NODEV && strcmp(rootdevice, "md0") == 0 && mdevlookup(0) == rootdev) {
++        plq110_panel_event(PLQ_MD0,0);
++        plq110_progress_note(32);
++        plq110_progress_show();
++    }
+ 	if (err) {
+ 		printf("setconf: IOFindBSDRoot returned an error (%d);"
+ 		    "setting rootdevice to 'sd0a'.\n", err);     /* XXX DEBUG TEMP */
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1,3 +1,5 @@
++
++#include "plq110-bsd-screen.h"
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+@@ -8164,7 +8166,7 @@
+  *		word width of the kernel. Once the self-exec completes, the
+  *		initproc might be different.
+  */
+-static int
++static __attribute__((noinline)) int
+ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+ {
+ 	int retval[2];
+@@ -8289,6 +8291,18 @@
+  * 3		2		NA		/usr/appleinternal/sbin/launchd.development
+  * 4		3		1		/sbin/launchd
+  */
++/* Capture the real exec return. The previous proc may have been replaced
++ * after a successful self-exec, so it is inspected only before calling it. */
++static __attribute__((noinline)) int
++plq110_panel_load(proc_t p, user_addr_t scratch, const char *path)
++{
++    bool target=p && p==initproc && p==current_proc() && proc_pid(p)==1 && path && strcmp(path,"/sbin/launchd")==0;
++    if (target) {plq110_panel_event(PLQ_LAUNCH,0);}
++    int result=load_init_program_at_path(p,scratch,path);
++    if (target) {plq110_panel_event(PLQ_EXEC_RETURN,(unsigned)result);}
++    return result;
++}
++
+ void
+ load_init_program(proc_t p)
+ {
+@@ -8319,7 +8333,7 @@
+ 
+ 		if (is_release_suffix) {
+ 			printf("load_init_program: attempting to load /sbin/launchd\n");
+-			error = load_init_program_at_path(p, (user_addr_t)scratch_addr, "/sbin/launchd");
++			error = plq110_panel_load(p, (user_addr_t)scratch_addr, "/sbin/launchd");
+ 			if (!error) {
+ 				return;
+ 			}
+@@ -8330,7 +8344,7 @@
+ 			strlcat(launchd_path, launchd_suffix, sizeof(launchd_path));
+ 
+ 			printf("load_init_program: attempting to load %s\n", launchd_path);
+-			error = load_init_program_at_path(p, (user_addr_t)scratch_addr, launchd_path);
++			error = plq110_panel_load(p, (user_addr_t)scratch_addr, launchd_path);
+ 			if (!error) {
+ 				return;
+ 			} else if (error != ENOENT) {
+@@ -8343,7 +8357,7 @@
+ 	error = ENOENT;
+ 	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
+ 		printf("load_init_program: attempting to load %s\n", init_programs[i]);
+-		error = load_init_program_at_path(p, (user_addr_t)scratch_addr, init_programs[i]);
++		error = plq110_panel_load(p, (user_addr_t)scratch_addr, init_programs[i]);
+ 		if (!error) {
+ 			return;
+ 		} else if (error != ENOENT) {
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -1,3 +1,6 @@
++
++#include "plq110-bsd-screen.h"
++#line 1 "bsd/dev/arm/systemcalls.c"
+ /*
+  * Copyright (c) 2000-2022 Apple Inc. All rights reserved.
+  */
+@@ -37,6 +40,168 @@
+ #endif
+ 
+ #include <sys/attr.h>
++
++#if defined(PLQ110_STAGE0_READONLY_WITNESS)
++#include <os/atomic_private.h>
++#include <sys/codesign.h>
++#include <sys/fcntl.h>
++#include <sys/mount.h>
++#include <sys/proc_private.h>
++#include <sys/vnode.h>
++
++extern dev_t mdevlookup(int devid);
++
++/* Only this boot's BSS is written. 0 = no observation, 1 = first call taken
++ * but unqualified (or still filling), 2 = complete. A reader must bind the
++ * exact newly linked image and the live, fresh run before interpreting it. */
++static struct {
++    uint32_t state, pid, syscall_number, saved_cpsr;
++    uint64_t saved_pc, esr;
++    uint32_t svc_word, md0_device;
++    uint64_t mount_flags, fileid, executable_size;
++    uint8_t cdhash[20];
++} plq110_stage0_first_svc __attribute__((used));
++
++
++#include <pexpert/device_tree.h>
++extern bool plq110_stage0_glyphs(const uint8_t token[8],unsigned failure);
++void plq110_stage0_keep_screen(void);
++void plq110_irq_notice(uint32_t phase, uint32_t reason);
++static uint8_t plq110_stage0_run_id[8];
++static uint32_t plq110_stage0_painted;
++static bool
++plq110_public_id(uint8_t id[8])
++{
++    DTEntry chosen;
++    const void *prop;
++    unsigned int len = 0;
++    uint8_t any = 0;
++    if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++        SecureDTGetProperty(chosen, "plq110-run-id", &prop, &len) != kSuccess || len != 8) { return false; }
++    memcpy(id, prop, 8);
++    for (unsigned i = 0; i < 8; i++) { any |= id[i]; }
++    return any != 0;
++}
++__attribute__((noinline)) void
++plq110_irq_notice(uint32_t phase, uint32_t reason)
++{
++    if (phase==3 && !reason) {plq110_panel_event(PLQ_GIC_READY,0);}
++    if (phase==0xff && reason>=1 && reason<=20) {plq110_panel_event(PLQ_GIC_STOP,reason);}
++    uint8_t id[8];
++    if (phase == 0xff && reason >= 1 && reason <= 20 && plq110_public_id(id)) {
++        (void)plq110_stage0_glyphs(id,reason);
++    }
++}
++static void
++plq110_stage0_screen(void)
++{
++    if (plq110_public_id(plq110_stage0_run_id) && plq110_stage0_glyphs(plq110_stage0_run_id,0)) {
++        os_atomic_store(&plq110_stage0_painted, 1, release);
++    }
++}
++__attribute__((noinline)) void
++plq110_stage0_keep_screen(void)
++{
++    plq110_panel_repaint();
++    if (os_atomic_load(&plq110_stage0_first_svc.state, acquire) == 2 &&
++        os_atomic_load(&plq110_stage0_painted, acquire) == 1) {
++        (void)plq110_stage0_glyphs(plq110_stage0_run_id,0);
++    }
++}
++
++static __attribute__((noinline)) void
++plq110_stage0_observe_first_svc(arm_saved_state_t *s, thread_t th, proc_t p, unsigned code)
++{
++    static const uint8_t hash[20] = {
++        0x1b,0xb1,0x9a,0xbc,0x5b,0xdc,0xa8,0x2b,0xa3,0xc7,
++        0x44,0x77,0xc6,0xfb,0x8f,0x1c,0xbc,0xb3,0x0e,0xa8
++    };
++    uint32_t word = 0, cpsr;
++    uint64_t pc, flags, esr;
++    const uint8_t *actual;
++    char console[sizeof("/dev/console")];
++    char execpath[32];
++    int execpathlen = sizeof(execpath);
++    dev_t md0;
++    vnode_t root = NULLVP, dev = NULLVP, text = NULLVP;
++    mount_t mp;
++    struct cs_blob *cs;
++    struct vnode_attr va;
++
++    if (p == PROC_NULL || p != initproc || p != current_proc() ||
++        th != current_thread() || proc_pid(p) != 1 ||
++        !os_atomic_cmpxchg(&plq110_stage0_first_svc.state, 0, 1, acq_rel)) {
++        return;
++    }
++    /* Consume the first syscall even when it fails qualification. Later calls
++     * can never impersonate it. The syscall's control flow is unchanged. */
++    if (!is_saved_state64(s)) {
++        return;
++    }
++    cpsr = get_saved_state_cpsr(s);
++    pc = get_saved_state_pc(s);
++    esr = get_saved_state_esr(s);
++    if ((cpsr & 0x1f) != 0 || ((esr >> 26) & 0x3f) != 0x15 || !(esr & (1U << 25)) ||
++        (esr & 0xffff) != 0x80 || pc != 0x1000016ecULL ||
++        code != SYS_open || get_saved_state_reg(s, 16) != SYS_open ||
++        get_saved_state_reg(s, 1) != O_RDWR || get_saved_state_reg(s, 2) != 0) {
++        return;
++    }
++    cs = csproc_get_blob(p);
++    if (cs == NULL || (actual = csblob_get_cdhash(cs)) == NULL ||
++        memcmp(actual, hash, sizeof(hash)) != 0 ||
++        copyin((user_addr_t)(pc - 4), &word, sizeof(word)) != 0 || word != 0xd4001001 ||
++        copyin((user_addr_t)get_saved_state_reg(s, 0), console, sizeof(console)) != 0 ||
++        memcmp(console, "/dev/console", sizeof(console)) != 0) {
++        return;
++    }
++
++    root = vfs_rootvnode();
++    text = proc_getexecutablevnode(p);
++    md0 = mdevlookup(0);
++    if (root == NULLVP || text == NULLVP || md0 == NODEV || rootdev != md0 ||
++        (mp = vnode_mount(root)) == NULL || mp != vnode_mount(text) ||
++        (dev = vfs_devvp(mp)) == NULLVP || vnode_specrdev(dev) != md0 ||
++        strcmp(vfs_statfs(mp)->f_fstypename, "apfs") != 0 ||
++        vn_getpath(text, execpath, &execpathlen) != 0 || strcmp(execpath, "/sbin/launchd") != 0) {
++        goto out;
++    }
++    flags = vfs_flags(mp);
++    if ((flags & (MNT_ROOTFS | MNT_RDONLY)) != (MNT_ROOTFS | MNT_RDONLY)) {
++        goto out;
++    }
++    VATTR_INIT(&va);
++    VATTR_WANTED(&va, va_fileid);
++    VATTR_WANTED(&va, va_data_size);
++    if (vnode_getattr(text, &va, vfs_context_current()) ||
++        !VATTR_IS_SUPPORTED(&va, va_fileid) || !VATTR_IS_SUPPORTED(&va, va_data_size) ||
++        va.va_fileid != 19 || va.va_data_size != 34912) {
++        goto out;
++    }
++    /* Save values from the live trap and mount. No user or kernel pointers. */
++    plq110_stage0_first_svc.pid = (uint32_t)proc_pid(p);
++    plq110_stage0_first_svc.syscall_number = code;
++    plq110_stage0_first_svc.saved_cpsr = cpsr;
++    plq110_stage0_first_svc.saved_pc = pc;
++    plq110_stage0_first_svc.esr = esr;
++    plq110_stage0_first_svc.svc_word = word;
++    plq110_stage0_first_svc.md0_device = (uint32_t)md0;
++    plq110_stage0_first_svc.mount_flags = flags;
++    plq110_stage0_first_svc.fileid = va.va_fileid;
++    plq110_stage0_first_svc.executable_size = va.va_data_size;
++    memcpy(plq110_stage0_first_svc.cdhash, actual, sizeof(hash));
++    os_atomic_store(&plq110_stage0_first_svc.state, 2, release);
++    uint8_t panel_id[8];
++    if (plq110_public_id(panel_id)) { plq110_panel_pid1(panel_id); }
++    plq110_stage0_screen();
++out:
++    if (dev != NULLVP) { vnode_put(dev); }
++    if (text != NULLVP) { vnode_put(text); }
++    if (root != NULLVP) { vnode_put(root); }
++}
++#endif
++
++#line 40 "bsd/dev/arm/systemcalls.c"
+ 
+ /*
+  * Bring-up aid: boot-arg systrace=1 logs every BSD system call that fails,
+@@ -199,6 +364,10 @@
+ 	uthread_reset_proc_refcount(uthread);
+ 
+ 	code = arm_get_syscall_number(state);
++#if defined(PLQ110_STAGE0_READONLY_WITNESS)
++	plq110_stage0_observe_first_svc(state, thread_act, proc, code);
++#endif
++#line 202 "bsd/dev/arm/systemcalls.c"
+ 
+ #define unix_syscall_kprintf(x...)      /* kprintf("unix_syscall: " x) */
+ 
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -1,3 +1,5 @@
++
++#include "plq110-bsd-screen.h"
+ /*
+  * Copyright (c) 2000-2017, 2024 Apple Inc. All rights reserved.
+  *
+@@ -468,7 +470,9 @@
+ 		SecureDTInit(PE_state.deviceTreeHead, PE_state.deviceTreeSize);
+ 		pe_identify_machine(boot_args_ptr);
+ 	} else {
++		plq110_panel_event(PLQ_IRQ_IN,0);
+ 		pe_arm_init_interrupts(args);
++		plq110_panel_event(PLQ_IRQ_RETURN,0);
+ 	}
+ 
+ 	if (!vm_initialized) {
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1,3 +1,5 @@
++
++#include "plq110-bsd-screen.h"
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+@@ -116,6 +118,7 @@
+  */
+ 
+ struct vc_info vinfo;
++extern uint32_t annibale_frames_shown;
+ 
+ void noroot_icon_test(void);
+ 
+@@ -1332,7 +1335,7 @@
+ 	int      linelongs, col;
+ 	int      rowline, rowlongs;
+ 
+-	if (!vinfo.v_depth) {
++	if (!vinfo.v_depth || annibale_frames_shown != 0) {
+ 		return;
+ 	}
+ 
+@@ -1615,7 +1618,7 @@
+ vc_paint_char(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
+     unsigned char ch_previous, int attrs_previous)
+ {
+-	if (!vinfo.v_depth) {
++	if (!vinfo.v_depth || annibale_frames_shown != 0) {
+ 		return;
+ 	}
+ 
+@@ -1703,7 +1706,7 @@
+ 	uint32_t *where;
+ 	int line, col;
+ 
+-	if (!vinfo.v_depth) {
++	if (!vinfo.v_depth || annibale_frames_shown != 0) {
+ 		return;
+ 	}
+ 
+@@ -1736,7 +1739,7 @@
+ {
+ 	uint32_t *from, *to, linelongs, i, line, rowline, rowscanline;
+ 
+-	if (!vinfo.v_depth) {
++	if (!vinfo.v_depth || annibale_frames_shown != 0) {
+ 		return;
+ 	}
+ 
+@@ -1770,7 +1773,7 @@
+ {
+ 	uint32_t *from, *to, linelongs, i, line, rowline, rowscanline;
+ 
+-	if (!vinfo.v_depth) {
++	if (!vinfo.v_depth || annibale_frames_shown != 0) {
+ 		return;
+ 	}
+ 
+@@ -2793,6 +2796,13 @@
+ 	}
+ }
+ 
++
++extern void plq110_progress_note(unsigned);
++extern void plq110_progress_show(void);
++static void plq110_entry_native(void);
++static void plq110_panel_revoke(void);
++static void plq110_panel_attach(void);
++
+ void
+ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ {
+@@ -2902,7 +2912,8 @@
+ 
+ 		// If we changed the virtual address, remove the old mapping
+ 		if (newVideoVirt != 0) {
+-			if (lastVideoVirt && lastVideoMapSize) {                                                /* Was the framebuffer mapped before? */
++			if (lastVideoVirt && lastVideoMapSize) {
++                plq110_panel_revoke();                                                /* Was the framebuffer mapped before? */
+ 				/* XXX why only !4K? */
+ 				if (!TEST_PAGE_SIZE_4K && lastVideoMapSize) {
+ 					pmap_remove(kernel_pmap, trunc_page_64(lastVideoVirt),
+@@ -2916,6 +2927,14 @@
+ 			lastVideoMapKmap = (NULL != kernel_map);                /* Remember how mapped */
+ 			lastVideoMapSize = newMapSize;                                  /* Remember the size */
+ 			lastVideoVirt    = newVideoVirt;                                /* Remember the virtual framebuffer address */
++            if (makeMapping && lastVideoVirt && lastVideoMapSize == 0xd98000 &&
++                vinfo.v_physaddr == 0xfc800000ULL && vinfo.v_baseaddr == lastVideoVirt &&
++                vinfo.v_width == 1272 && vinfo.v_height == 2800 &&
++                vinfo.v_rowbytes == 5088 && vinfo.v_depth == 32) {
++                plq110_progress_note(4);
++                plq110_entry_native();
++                plq110_panel_attach();
++            }
+ 		}
+ 
+ 		if (kPEBaseAddressChange != op) {
+@@ -2973,6 +2992,7 @@
+ 		gc_enable( !graphics_now );
+ 		gc_acquired = TRUE;
+ 		gc_desire_text = FALSE;
++		plq110_progress_show();
+ 		break;
+ 
+ 	case kPEDisableScreen:
+@@ -3103,6 +3123,7 @@
+ 				vcputc( '\r' );
+ 			}
+ 		}
++		plq110_progress_show();
+ 	}
+ }
+ 
+@@ -3305,3 +3326,157 @@
+ }
+ 
+ #endif /* defined(XNU_TARGET_OS_OSX) */
++
++
++/* The text console must have acquired and mapped precisely the PLQ110 GOP.
++ * Paint a single line through XNU's usual glyph/shadow-buffer implementation.
++ * No console switching, firmware calls, manual mappings or hardware setup. */
++bool plq110_stage0_glyphs(const uint8_t token[8], unsigned failure);
++__attribute__((noinline)) bool
++plq110_stage0_glyphs(const uint8_t token[8], unsigned failure)
++{
++    char line[] = "PLQ110 0000000000000000 APFS MD0 PID1 EL0 OPEN";
++    static const char hex[] = "0123456789abcdef";
++    const uint64_t bytes = 14246400, base = 0xfc800000ULL;
++    const unsigned int count = sizeof(line) - 1;
++    bool ok = false;
++    uint8_t any = 0;
++    for (unsigned i = 0; i < 8; i++) {
++        any |= token[i]; line[7+2*i] = hex[token[i] >> 4]; line[8+2*i] = hex[token[i] & 15];
++    }
++    if (failure > 20) { return false; }
++    if (failure) {
++        memset(line+23,' ',count-23);
++        memcpy(line+23," GIC STOP R00",13);
++        line[34] = (char)('0' + failure/10); line[35] = (char)('0' + failure%10);
++    }
++    if (!any || !vm_initialized || !gc_initialized || !gc_enabled || !gc_acquired ||
++        gc_graphics_boot || console_is_serial() || !vinfo.v_baseaddr ||
++        !lck_ticket_lock_try(&vcputc_lock, &vconsole_lck_grp)) {
++        return false;
++    }
++    if (!gc_initialized || !gc_enabled || !gc_acquired || gc_graphics_boot ||
++        !vc_rendered_font || gc_ops.paint_char != vc_paint_char ||
++        vinfo.v_width != 1272 || vinfo.v_height != 2800 || vinfo.v_depth != 32 ||
++        vinfo.v_rowbytes != 5088 || vinfo.v_rotate != 0 || vinfo.v_columns < count ||
++        vinfo.v_rows < 2 || vinfo.v_baseaddr != lastVideoVirt || lastVideoMapSize != 0xd98000 ||
++        (vinfo.v_physaddr && vinfo.v_physaddr != base) || PAGE_SIZE != 16384 ||
++        (lastVideoVirt & 16383) || lastVideoVirt > (vm_offset_t)-1 - bytes) {
++        goto out;
++    }
++    /* Verify each already-mapped visible page and the last visible byte. The
++     * rounded tail is never used for glyphs or sampled as pixel data. */
++    for (uint64_t i = 0; i < bytes; i += 16384) {
++        if (kvtophys(lastVideoVirt + i) != base + i) { goto out; }
++    }
++    if (kvtophys(lastVideoVirt + bytes - 1) != base + bytes - 1) { goto out; }
++    for (unsigned i = 0; i < count; i++) { gc_paint_char(i, 1, line[i], ATTR_NONE); }
++    ok = true;
++out:
++    VCPUTC_LOCK_UNLOCK();
++    return ok;
++}
++
++#include "plq110-progress-screen.inc"
++
++#define PLX_ENTRY_GRANT 0xbfc22f6e63b5d987
++#define PLX_ARGS_PA 0x905e00000
++/* Private PLQ110 single-CPU screen grant. No EFI references or permanent
++ * mappings. The first two stages are set in start.s; after MMU activation
++ * XNU reads the hardware translations before it regards memory as writable. */
++#define PLX_R(reg) ({ uint64_t _q; __asm__ volatile("mrs %0," #reg : "=r"(_q) :: "memory"); _q; })
++#define PLX_MASK 0x0000fffffffff000ULL
++#define PLX_LINK_VIRT 0xfffffff004000000ULL
++#define PLX_RAM 0x900000000ULL
++#define PLX_FB 0xfc800000ULL
++#define PLX_STRIDE 5088U
++#define PLX_Y 884U
++#define PLX_X 160U
++#define PLX_W 192U
++#define PLX_H 20U
++/* state, both bootstrap roots, both permanent roots, successful native VA */
++volatile uint64_t plq110_entry_record[6] __attribute__((used,aligned(8),section("__DATA,__data"))) = {0};
++_Static_assert(sizeof(plq110_entry_record)==48,"unexpected entry record");
++_Static_assert(PLX_X>=144 && PLX_X+PLX_W<=400 && PLX_Y>=832 && PLX_Y+PLX_H<=912,"GOP grant bounds");
++_Static_assert(PLX_Y>3*16 && (PLX_X*4U)%64==0 && (PLX_W*4U)%64==0,"draw outside console or unaligned footprint");
++
++/* The CPU0 path masks IRQ/FIQ throughout these brief PAR transactions. */
++static __attribute__((noinline)) bool
++plq110_entry_page(uint64_t a, uint64_t pa, uint8_t want)
++{
++    if (PLX_R(CurrentEL)!=4 || PLX_R(MPIDR_EL1)!=0x80000000ULL ||
++        !(PLX_R(SCTLR_EL1)&1) || (PLX_R(DAIF)&0xc0)!=0xc0) { return false; }
++    uint64_t saved=PLX_R(PAR_EL1),r,w,restored;
++    __asm__ volatile("at s1e1r,%3\n isb\n mrs %0,par_el1\n"
++                     "at s1e1w,%3\n isb\n mrs %1,par_el1\n"
++                     "msr par_el1,%4\n isb\n mrs %2,par_el1"
++                     :"=&r"(r),"=&r"(w),"=&r"(restored):"r"(a),"r"(saved):"memory");
++    return saved==restored && !((r|w)&1) && (a&4095)==(pa&4095) &&
++        (r&PLX_MASK)==(pa&PLX_MASK) && (w&PLX_MASK)==(pa&PLX_MASK) &&
++        (r>>56)==want && (w>>56)==want;
++}
++
++static bool plq110_entry_data(uint64_t a)
++{
++    return a>=PLX_LINK_VIRT && a-PLX_LINK_VIRT<0x180000000ULL &&
++        plq110_entry_page(a, a-PLX_LINK_VIRT+PLX_RAM, 0xff);
++}
++
++/* Before the old PE progress note's first LSE, check the exact BSS word's
++ * live, writable Normal-WB mapping on the actual bootstrap tables. No LSE
++ * or early I/O is required for the new receipt. */
++__attribute__((noinline)) bool plq110_entry_bss(void)
++{
++    return plq110_entry_data((uint64_t)&plq110_progress_mask);
++}
++
++__attribute__((noinline)) void plq110_entry_arm(void)
++{
++    if (!plq110_entry_bss() || !plq110_entry_data((uint64_t)plq110_entry_record) ||
++        !plq110_entry_data((uint64_t)&plq110_entry_record[5]) || plq110_entry_record[0]!=3 ||
++        (PLX_R(TTBR0_EL1)&PLX_MASK)!=plq110_entry_record[1] ||
++        (PLX_R(TTBR1_EL1)&PLX_MASK)!=plq110_entry_record[2]) { return; }
++    plq110_entry_record[0]=7;
++}
++
++__attribute__((noinline)) void plq110_entry_vm(uint64_t low, uint64_t high)
++{
++    if (!plq110_entry_data((uint64_t)plq110_entry_record) || !plq110_entry_data((uint64_t)&plq110_entry_record[5]) ||
++        plq110_entry_record[0]!=7 || ((low|high)&4095) || low==high ||
++        low<PLX_ARGS_PA+0x404000 || high<PLX_ARGS_PA+0x404000 || low>=0xa80000000ULL || high>=0xa80000000ULL ||
++        low==plq110_entry_record[1] || high==plq110_entry_record[2] ||
++        (PLX_R(TTBR0_EL1)&PLX_MASK)!=low || (PLX_R(TTBR1_EL1)&PLX_MASK)!=high) { return; }
++    plq110_entry_record[3]=low; plq110_entry_record[4]=high; plq110_entry_record[0]=15;
++}
++
++/* Called on the first native ml_io_map_unmappable mapping, before text/VC
++ * acquisition. Only the exact previously released GOP strip is donated.
++ * The kernel's VM_WIMG_WCOMB mapping on this build must resolve to 0x44.
++ * Validate both ends of each <4KiB row before the first native pixel store. */
++static __attribute__((noinline)) void plq110_entry_native(void)
++{
++    uint8_t token[8]; uint64_t current=0;
++    if (plq110_entry_record[0]!=15 || !plq110_progress_id(token) ||
++        !lastVideoVirt || (lastVideoVirt&16383) || PAGE_SIZE!=16384 ||
++        lastVideoMapSize!=0xd98000 || vinfo.v_physaddr!=PLX_FB || vinfo.v_baseaddr!=lastVideoVirt ||
++        vinfo.v_rotate || vinfo.v_width!=1272 || vinfo.v_height!=2800 || vinfo.v_rowbytes!=PLX_STRIDE ||
++        vinfo.v_depth!=32 || lastVideoVirt>(uint64_t)-1 - 0xd98000 ||
++        (PLX_R(TTBR0_EL1)&PLX_MASK)!=plq110_entry_record[3] ||
++        (PLX_R(TTBR1_EL1)&PLX_MASK)!=plq110_entry_record[4]) { return; }
++    __builtin_memcpy(&current,token,8); if (current!=PLX_ENTRY_GRANT) { return; }
++    for (unsigned y=0; y<PLX_H; y++) {
++        uint64_t off=(y+PLX_Y)*PLX_STRIDE+4*PLX_X, end=off+4*PLX_W-1;
++        if (!plq110_entry_page(lastVideoVirt+off, PLX_FB+off, 0x44) ||
++            !plq110_entry_page(lastVideoVirt+end, PLX_FB+end, 0x44)) { return; }
++    }
++    for (unsigned y=0; y<PLX_H; y++) {
++        volatile uint32_t *p=(volatile uint32_t *)(lastVideoVirt+(y+PLX_Y)*PLX_STRIDE+4*PLX_X);
++        for (unsigned x=0; x<PLX_W; x++) {
++            p[x]=(x%32<24 && x<160) ? (x<64?0xffffffU:0x68ff9eU) : 0;
++        }
++    }
++    __asm__ volatile("dsb sy" ::: "memory");
++    plq110_entry_record[5]=lastVideoVirt; plq110_entry_record[0]=31;
++}
++
++#include "plq110-bsd-screen.inc"
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -656,6 +656,8 @@
+ 
+ 	mov		x20, x0
+ 	mov		x21, #0
++	b _plq110_entry_phys
++Lplx_entry_done:
+ 	LOADER_CHECKPOINT 1
+ 
+ 	// Set low reset vector before attempting anything that might trap
+@@ -939,6 +941,8 @@
+ 
+ 	cbnz	x21, 1f								// boot CPU cold start only
+ 	LOADER_CHECKPOINT 4
++	b _plq110_entry_tables
++Lplx_tables_done:
+ 1:
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+@@ -1074,3 +1078,159 @@
+ //#include	"globals_asm.h"
+ 
+ /* vim: set ts=4: */
++
++#define PLX_ENTRY_GRANT 0xbfc22f6e63b5d987
++#define PLX_ARGS_PA 0x905e00000
++/* Only on the cold boot CPU. Both hooks use direct branches (no stack, LR,
++ * atomics, firmware, checkpoints, MMIO or translation changes). Never borrow
++ * the existing four-word loader slot. Entry without a grant proceeds normally.
++ * MOV64 is the same no-literal-pool immediate materialization as start.s. */
++.text
++.p2align 2
++.globl _plq110_entry_phys
++_plq110_entry_phys:
++    cbz x6, Lplx_entry_done
++    MOV64 x9, PLX_ENTRY_GRANT
++    cmp x6, x9
++    b.ne Lplx_entry_done
++    mvn x9, x9
++    cmp x7, x9
++    b.ne Lplx_entry_done
++    mrs x9, CurrentEL
++    cmp x9, #4
++    b.ne Lplx_entry_done
++    mrs x9, MPIDR_EL1
++    mov x10, #0x80000000
++    movk x10, #1, lsl #16
++    movk x10, #0x100
++    cmp x9, x10
++    b.ne Lplx_entry_done
++    mrs x9, SCTLR_EL1
++    tbnz x9, #0, Lplx_entry_done
++    tbnz x9, #2, Lplx_entry_done
++    tbnz x9, #12, Lplx_entry_done
++    mrs x9, DAIF
++    and x9, x9, #0x3c0
++    cmp x9, #0x3c0
++    b.ne Lplx_entry_done
++    adrp x9, _loader_stub_slot@PAGE
++    add x9, x9, _loader_stub_slot@PAGEOFF
++    ldr x10, [x9]
++    MOV64 x11, 0x545352444c554e58
++    cmp x10, x11
++    b.ne Lplx_entry_done
++    ldr x10, [x9,#8]
++    cbnz x10, Lplx_entry_done
++    ldr x10, [x9,#16]
++    MOV64 x11, 0x3153424536514c50
++    cmp x10, x11
++    b.ne Lplx_entry_done
++    ldr x10, [x9,#24]
++    MOV64 x11, 0x18fc000000
++    cmp x10, x11
++    b.ne Lplx_entry_done
++    MOV64 x9, PLX_ARGS_PA
++    cmp x20, x9
++    b.ne Lplx_entry_done
++    ldr w9, [x20]
++    mov w10, #2
++    movk w10, #2, lsl #16
++    cmp x9, x10
++    b.ne Lplx_entry_done
++    ldr x9, [x20,#8]
++    MOV64 x10, 0xfffffff004000000
++    cmp x9, x10
++    b.ne Lplx_entry_done
++    ldr x9, [x20,#16]
++    mov x10, #0x900000000
++    cmp x9, x10
++    b.ne Lplx_entry_done
++    ldr x9, [x20,#24]
++    mov x10, #0x180000000
++    cmp x9, x10
++    b.ne Lplx_entry_done
++    ldr x9, [x20,#32]
++    add x10, x20, #0xf04, lsl #12
++    cmp x9, x10
++    b.ne Lplx_entry_done
++    ldr x9, [x20,#40]
++    mov x10, #0xfc800000
++    cmp x9, x10
++    b.ne Lplx_entry_done
++    ldr x9, [x20,#48]
++    cbnz x9, Lplx_entry_done
++    ldr x9, [x20,#56]
++    mov x10, #5088
++    cmp x9, x10
++    b.ne Lplx_entry_done
++    ldr x9, [x20,#64]
++    cmp x9, #1272
++    b.ne Lplx_entry_done
++    ldr x9, [x20,#72]
++    cmp x9, #2800
++    b.ne Lplx_entry_done
++    ldr x9, [x20,#80]
++    cmp x9, #32
++    b.ne Lplx_entry_done
++    adrp x9, _plq110_entry_record@PAGE
++    add x9, x9, _plq110_entry_record@PAGEOFF
++    ldr x10, [x9]
++    cbnz x10, Lplx_entry_done
++    mov x8, #1
++    str x8, [x9]
++    mov w7, #24                     // the first bar is white
++    b Lplx_phys_row_start
++
++.p2align 2
++.globl _plq110_entry_tables
++_plq110_entry_tables:
++    cbnz x21, Lplx_tables_done
++    mrs x9, SCTLR_EL1
++    tbnz x9, #0, Lplx_tables_done
++    tbnz x9, #2, Lplx_tables_done
++    tbnz x9, #12, Lplx_tables_done
++    adrp x9, _plq110_entry_record@PAGE
++    add x9, x9, _plq110_entry_record@PAGEOFF
++    ldr x10, [x9]
++    cmp x10, #1
++    b.ne Lplx_tables_done
++    mrs x10, TTBR0_EL1
++    mrs x11, TTBR1_EL1
++    and x10, x10, #0x0000fffffffff000
++    and x11, x11, #0x0000fffffffff000
++    cmp x10, x25
++    b.ne Lplx_tables_done
++    add x12, x25, PGBYTES
++    cmp x11, x12
++    b.ne Lplx_tables_done
++    str x10, [x9,#8]
++    str x11, [x9,#16]
++    mov x8, #3
++    str x8, [x9]
++    mov w7, #56                     // second white bar, gap 8
++Lplx_phys_row_start:
++    MOV64 x12, (0xfc800000 + 884 * 5088 + 160 * 4)
++    mov w3, #20
++    mov w4, #0xffffff
++    mov w10, #5088
++Lplx_row:
++    mov w5, #0
++Lplx_pixel:
++    cmp w5, w7
++    csel w11, w4, wzr, lo
++    sub w13, w5, #24
++    cmp w13, #8
++    csel w11, wzr, w11, lo
++    str w11, [x12,w5,uxtw #2]
++    add w5, w5, #1
++    cmp w5, #192
++    b.lo Lplx_pixel
++    add x12, x12, x10
++    subs w3, w3, #1
++    b.ne Lplx_row
++    dsb sy
++    cmp w8, #1
++    b.eq Lplx_entry_done
++    b Lplx_tables_done
++.globl _plq110_entry_phys_end
++_plq110_entry_phys_end:
+--- a/osfmk/arm64/gic_v3_irq.c
++++ b/osfmk/arm64/gic_v3_irq.c
+@@ -658,3 +658,5 @@
+ }
+ 
+ #endif /* GENERIC_GIC_V3_IRQ */
++
++#include "irq-handoff-reset.c"
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -40,12 +40,19 @@
+  * recent part (a ring); room is left for what is appended on the way out (the kernel message
+  * buffer, a panic's text). loader_log_linearize() puts the pieces in order before returning.
+  */
++/* This derivative runs only on the boot CPU. It does not own the K90
++ * peripherals, persistent storage, or a vendor watchdog. */
++enum { plq110_single_cpu_ram_boot = 0 };
++
+ #define LOADER_LOG_SIZE (1536 * 1024)
+ #define LOADER_LOG_HEAD (256 * 1024)
+ #define LOADER_LOG_RING (1024 * 1024)
+ 
+ #if defined(GENERIC_GIC_V3_IRQ)
+ extern void gic_v3_irq_quiesce(void);
++#if defined(PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC)
++extern void plq110_clock_restore_selector(void);
++#endif
+ extern void gic_v3_irq_cpu_shutdown(void);
+ #endif
+ 
+@@ -337,6 +344,9 @@
+ void
+ loader_panic_sync_ufs(const char *reason, uint32_t flags)
+ {
++	if (plq110_single_cpu_ram_boot) {
++		return;
++	}
+ 	uint64_t daif;
+ 	bool locked = false;
+ 	clock_sec_t secs = 0;
+@@ -658,6 +668,16 @@
+ 	}
+ 	loader_return_entered = true;
+ #if defined(GENERIC_GIC_V3_IRQ)
++	/* EFI resumes on this same processor. Its return stub restores DAIF
++	 * and the virtual timer. Keep a new timer interrupt out of the handoff. */
++	if (plq110_single_cpu_ram_boot) {
++		__asm__ volatile ("msr DAIFSet, #0xf" ::: "memory");
++		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
++		__asm__ volatile ("isb" ::: "memory");
++	}
++#if defined(PLQ110_SINGLE_CPU_CLOCK_RETURN_DIAGNOSTIC)
++	plq110_clock_restore_selector();
++#endif
+ 	gic_v3_irq_quiesce();
+ 	/*
+ 	 * With a core of its own (bootcpu=) the kernel does not go back into the loader's code on
+@@ -666,7 +686,8 @@
+ 	 * nothing pending: after a panic the "stop" signal and the timer are.
+ 	 */
+ 	/* Early checkpoints can return before PE_init_platform installs bootArgs. */
+-	if (PE_state.bootArgs != NULL && PE_parse_boot_argn("bootcpu", &own_core, sizeof(own_core))) {
++	if (!plq110_single_cpu_ram_boot && PE_state.bootArgs != NULL &&
++	    PE_parse_boot_argn("bootcpu", &own_core, sizeof(own_core))) {
+ 		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
+ 		gic_v3_irq_cpu_shutdown();
+ 	}
+@@ -783,7 +804,9 @@
+ 	 * this is done by the boot processor, the one the loader gave us. This call comes back
+ 	 * on that processor only (on another one it has it call loader_return() in its turn).
+ 	 */
+-	psci_smp_stop_others();
++	if (!plq110_single_cpu_ram_boot) {
++		psci_smp_stop_others();
++	}
+ #endif
+ 	/*
+ 	 * A panic's text is first collected in the panic buffer and only later
+@@ -804,6 +827,11 @@
+ 				loader_log_putc(loader_panic_buf[i]);
+ 			}
+ 		}
++	}
++	if (plq110_single_cpu_ram_boot) {
++		/* Reason 4 distinguishes a panic from an orderly return to EFI. */
++		loader_jump(loader_panicked ? 4 : 0, 0);
++		return;
+ 	}
+ 	/* After a panic: the log again, now with the panic buffer and the console's end, before storage quiesces */
+ 	if (loader_panicked) {
+@@ -846,6 +874,14 @@
+ {
+ 	if (loader_stub_slot[2] == n) {
+ 		loader_jump(2, n);
++		/* A requested stop cannot run on into peripheral initialization if
++		 * this CPU cannot construct the return mapping. */
++		if (plq110_single_cpu_ram_boot) {
++			__asm__ volatile ("msr DAIFSet, #0xf" ::: "memory");
++			for (;;) {
++				__asm__ volatile ("wfe");
++			}
++		}
+ 	}
+ }
+ 
+@@ -882,7 +918,7 @@
+ 		loader_panicked = true;
+ 		loader_panic_sync_ufs("return_panic_timer", 2);
+ 	}
+-	if (!as_panic) {
++	if (!plq110_single_cpu_ram_boot && !as_panic) {
+ 		annibale_var_save_on_return();   /* the data volume kept, while the system is still whole */
+ 		annibale_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+ 		annibale_modem_stop();
+@@ -928,9 +964,11 @@
+ 		for (const char *c = banner; *c; c++) {
+ 			loader_log_putc(*c);
+ 		}
+-		annibale_var_save_on_return();
+-		annibale_wifi_stop();
+-		annibale_modem_stop();
++		if (!plq110_single_cpu_ram_boot) {
++			annibale_var_save_on_return();
++			annibale_wifi_stop();
++			annibale_modem_stop();
++		}
+ 		loader_return();
+ 	}
+ 	clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
+@@ -1012,6 +1050,9 @@
+ void
+ hv_wdt_pet_NOW(void)
+ {
++	if (plq110_single_cpu_ram_boot) {
++		return;
++	}
+ 	register uint64_t x0 __asm__("x0") = VIRT_WDT_PET;
+ 	register uint64_t x1 __asm__("x1") = 0;
+ 	register uint64_t x2 __asm__("x2") = 0;
+@@ -1049,6 +1090,9 @@
+ static void
+ hv_wdt_pet_init(void)
+ {
++	if (plq110_single_cpu_ram_boot) {
++		return;
++	}
+ 	PE_parse_boot_argn("hv_wdt_pet", &hv_wdt_enabled, sizeof(hv_wdt_enabled));
+ 	hv_wdt_call = thread_call_allocate(hv_wdt_pet, NULL);
+ 	hv_wdt_pet(NULL, NULL);
+--- a/iokit/Kernel/GenericARMPE.cpp
++++ b/iokit/Kernel/GenericARMPE.cpp
+@@ -197,18 +197,6 @@
+ 
+ OSDefineMetaClassAndStructors(GenericARMPE, IODTPlatformExpert);
+ 
+-IOService *
+-GenericARMPE::probe(IOService * provider, SInt32 * score)
+-{
+-	/*
+-	 * IODTPlatformExpert::probe() wants an IONameMatch against the root
+-	 * node; this expert is the only one built in, so it takes any board.
+-	 */
+-	if (!IOPlatformExpert::probe(provider, score)) {
+-		return NULL;
+-	}
+-	return this;
+-}
+ 
+ /*
+  * MobileGestalt's WifiAddress answer (libMobileGestalt, MGIOKitSupport.c) reads /chosen
+@@ -253,105 +241,7 @@
+ 	OSSafeReleaseNULL(existing);
+ }
+ 
+-bool
+-GenericARMPE::start(IOService * provider)
+-{
+-	if (!super::start(provider)) {
+-		return false;
+-	}
+-	IOLog("GenericARMPE: platform \"%s\"\n", provider->getName());
+-	/* XNU 12377 boots CPUs inside ml_processor_register(), before start() returns. */
+-	psci_smp_init();
+-
+-	/*
+-	 * super::start() published the /cpus children as nubs. Attach a CPU driver to each
+-	 * one the kernel has a number for, register them all -- that settles the CPU count --
+-	 * and then start them, the boot processor (number master_cpu) first.
+-	 */
+-	static GenericARMCPU * cpus[MAX_CPUS];        /* (static: the slower cores may be started later, see below) */
+-	unsigned int count = 0;
+-	OSIterator * iter = getChildIterator(gIOServicePlane);
+-	if (iter != NULL) {
+-		OSObject * obj;
+-		while ((obj = iter->getNextObject()) != NULL) {
+-			IOService * nub = OSDynamicCast(IOService, obj);
+-			int number = nub ? GenericARMCPU::cpuNumberOfNub(nub) : -1;
+-
+-			if (number < 0 || number >= MAX_CPUS || cpus[number] != NULL) {
+-				continue;
+-			}
+-			GenericARMCPU * cpu = new GenericARMCPU;
+-			if (cpu != NULL && cpu->init() && cpu->attach(nub)) {
+-				if (cpu->start(nub)) {
+-					cpus[number] = cpu;     /* kept: the kernel has its address as the cpu's id */
+-					count++;
+-					continue;
+-				}
+-				cpu->detach(nub);
+-			}
+-			if (cpu != NULL) {
+-				cpu->release();
+-			}
+-		}
+-		iter->release();
+-	}
+-	if (cpus[master_cpu] != NULL) {
+-		/* Unblocks everything that waits for the CPU count to be known. */
+-		ml_set_max_cpus(count);
+-		/*
+-		 * The slower cores (an L2 access penalty, the loader's "small-core") are started 28 seconds
+-		 * later (boot-arg small_cores_after=S; 0: at once). With all seven from the start the lock
+-		 * screen came 1.5 s later than with the four big ones alone (26.5-27.0 s after the kernel
+-		 * began instead of 25.3-25.5: start-up's other work shares memory and cache with
+-		 * SpringBoard's), while that work as a whole was done earlier (34 s instead of 38). With
+-		 * the slower cores joining once the lock screen is there: 25.3 s and 36 s.
+-		 */
+-		uint32_t later = 28;
+-		static thread_call_t later_call;
+-
+-		PE_parse_boot_argn("small_cores_after", &later, sizeof(later));
+-		cpus[master_cpu]->run();
+-		for (unsigned int number = 0; number < MAX_CPUS; number++) {
+-			if (cpus[number] != NULL && number != (unsigned int)master_cpu) {
+-				if (later != 0 && ml_get_topology_info()->cpus[number].l2_access_penalty != 0) {
+-					continue;
+-				}
+-				cpus[number]->run();
+-			}
+-		}
+-		if (later != 0) {
+-			uint64_t deadline;
+-
+-			later_call = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
+-				for (unsigned int number = 0; number < MAX_CPUS; number++) {
+-					if (cpus[number] != NULL && ml_get_topology_info()->cpus[number].l2_access_penalty != 0) {
+-						cpus[number]->run();
+-					}
+-				}
+-				IOLog("GenericARMPE: the slower cores started too: %u processors running\n", processor_avail_count);
+-			}, NULL);
+-			clock_interval_to_deadline(later, NSEC_PER_SEC, &deadline);
+-			thread_call_enter_delayed(later_call, deadline);
+-		}
+-		if (count > 1) {
+-			IOLog("GenericARMPE: %u of %u processors are running\n", processor_avail_count, count);
+-		}
+-	}
+-
+-	publishWifiAddress();
+-	publishHapticsNode(provider);
+-	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
+-	registerService();
+-
+-	/* Stand-ins for the closed graphics drivers that the iOS window server talks to. */
+-	MiniIOSurfaceStart(this);
+-	MiniM2ScalerStart(this);
+-	MiniIOMobileFramebufferStart(this);
+-	MiniAppleARMBacklightStart(this);
+-	MiniAppleKeyStoreStart();
+-	MiniIONetworkStackStart();
+-	return true;
+-}
++#include "plq110-board-platform.inc"
+ 
+ /*
+  * The time of day. On hardware the calendar clock is synced from the PMIC RTC and persist
+@@ -421,7 +311,7 @@
+ const char *
+ GenericARMPE::excludeList(void)
+ {
+-	return "('chosen', 'memory', 'options', 'aliases', 'defaults', 'pram', 'cpus')";
++	return "('chosen', 'memory', 'options', 'aliases', 'defaults', 'pram', 'cpus', 'arm-io')";
+ }
+ 
+ /*
