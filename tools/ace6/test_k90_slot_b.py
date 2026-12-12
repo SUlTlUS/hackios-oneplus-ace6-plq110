@@ -1,5 +1,6 @@
 """Host tests for PLQ110 persistent B-slot UFS Query UPIU, LUN 4 GPT guard, slot round-trip, and image detection."""
 import importlib.util
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -9,7 +10,13 @@ import unittest
 import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
-BACKUP = ROOT / 'out/ace6/observations/mac-ab-slot-inspect-20261208'
+_ENV_BACKUP = os.environ.get('ACE6_BACKUP_DIR') or os.environ.get('BACKUP_DIR')
+BACKUP = (
+    Path(_ENV_BACKUP).expanduser()
+    if _ENV_BACKUP
+    else (ROOT / 'ace6-backup' if (ROOT / 'ace6-backup/lun4-gpt-tail.bin').is_file()
+          else ROOT / 'out/ace6/observations/mac-ab-slot-inspect-20261208')
+)
 LUN0_SEC_HDR = ROOT / 'out/ace6/observations/mac-darwin-32g-commit-20261204T090126919493Z/after-secondary-header.bin'
 CANDIDATE_MOD_PATH = ROOT / 'tools/ace6/mac/local/k90_loader_candidate.py'
 
@@ -552,10 +559,22 @@ def parse_gpt_entries(head_bytes, tail_bytes, lun_blocks):
 
 class TestSlotB(unittest.TestCase):
     def test_slot_b_end_to_end(self):
+        required_inputs = [
+            BACKUP / 'lun0-gpt-head.bin',
+            BACKUP / 'lun4-gpt-head.bin',
+            BACKUP / 'lun4-gpt-tail.bin',
+            BACKUP / 'boot_a.img',
+            BACKUP / 'boot_b.img',
+            LUN0_SEC_HDR,
+        ]
+        missing = [str(p) for p in required_inputs if not p.is_file()]
+        if missing:
+            self.skipTest(f'requires local device GPT/boot backups (missing {missing[0]})')
         cand_mod = load_candidate_mod()
         slotb_builds = sorted((ROOT / 'out/ace6/mac-build').glob('ace6-k90-mu-*/boot.img'),
                               key=lambda p: p.stat().st_mtime, reverse=True)
-        self.assertTrue(slotb_builds, 'missing built boot_b.img; run k90_mu_package.py first')
+        if not slotb_builds:
+            self.skipTest('missing built boot.img; run k90_mu_package.py first')
         new_boot_b = slotb_builds[0]
 
         with tempfile.TemporaryDirectory() as tmp:

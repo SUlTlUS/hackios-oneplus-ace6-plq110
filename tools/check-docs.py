@@ -144,16 +144,26 @@ def main():
     parser.add_argument("files", nargs="*", type=Path, help="默认检查三个仓库的跟踪 Markdown")
     args = parser.parse_args()
     try:
-        project_files = set(tracked_documents(ROOT))
+        all_root_docs = set(tracked_documents(ROOT))
+        project_files = {
+            path for path in all_root_docs
+            if not any(path.is_relative_to(repo) for repo in REPOS[1:])
+        }
         if args.files:
             files = sorted({path.resolve() for path in args.files})
             if any(not path.is_relative_to(ROOT) for path in files):
                 parser.error("文件必须位于工作区中")
             project_files.update(path for path in files if not any(path.is_relative_to(repo) for repo in REPOS[1:]))
         else:
-            if any(not (repo / ".git").exists() for repo in REPOS[1:]):
-                parser.error("全量检查需要先检出两个代码子模块")
-            files = sorted(project_files.union(*(set(tracked_documents(repo)) for repo in REPOS[1:])))
+            extra_docs = []
+            for repo in REPOS[1:]:
+                if (repo / ".git").exists():
+                    extra_docs.append(set(tracked_documents(repo)))
+                elif repo.is_dir():
+                    extra_docs.append({p for p in all_root_docs if p.is_relative_to(repo)})
+                else:
+                    parser.error(f"全量检查需要先检出代码目录：{repo.name}")
+            files = sorted(project_files.union(*extra_docs))
         problems, links = check(files, project_files, complete=not args.files)
     except subprocess.CalledProcessError:
         print("无法枚举文档，请先检出顶层仓库与两个代码子模块。", file=sys.stderr)
