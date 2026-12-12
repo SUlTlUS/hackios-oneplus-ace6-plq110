@@ -7,7 +7,11 @@ from cp20_exception_state import B,KDIR,KERNEL,ROOT,limited,need,sha,vm
 from verify import MachO
 
 BOARD=ROOT/'devices/ace6/xnu26'
-SRC=(ROOT.parent/'ace6-work/out/ace6/kernel-src/xnu-src/xnu-12377.121.6').resolve()
+_KREL=Path('out/ace6/kernel-src/xnu-src/xnu-12377.121.6')
+SRC=next((p.resolve() for p in (
+    Path(os.environ['ACE6_KERNEL_SRC']).expanduser() if os.environ.get('ACE6_KERNEL_SRC') else None,
+    ROOT/_KREL, ROOT.parent/'ace6-work'/_KREL, ROOT.parent/'ace6-mac/ace6-work'/_KREL,
+) if p and p.is_dir()), (ROOT/_KREL).resolve())
 DONOR=SRC.parents[1]/'xnu/files/osfmk/arm64/gic_v3_irq.c'
 REL=Path('osfmk/arm64/gic_v3_irq.c')
 ORIGINAL='3105069c0349877ce80dfa08fc066b8161e2180878df1e82bb620398572f47b3'

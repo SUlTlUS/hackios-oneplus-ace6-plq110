@@ -119,6 +119,7 @@ static void *(*derived_storage)(CMBaseObjectRef);
 static CMBaseClassID (*device_class_id)(void);
 static CMBaseClassID (*stream_class_id)(void);
 static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */
+static CFStringRef port_back_uw;        /* kFigCapturePortType_BackFacingSuperWideCamera */
 static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */
 
 /*
@@ -157,6 +158,8 @@ find_functions(void)
 	stream_class_id = dlsym(RTLD_DEFAULT, "FigCaptureStreamGetClassID");
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingCamera");
 	port_back = port != NULL ? *port : NULL;
+	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingSuperWideCamera");
+	port_back_uw = port != NULL ? *port : NULL;
 	/* On iPhone18,3 (V57), Front Ultra Wide and Front Virtual bind PortTypeFrontSuperWide. */
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_FrontFacingSuperWideCamera");
 	if (port == NULL || *port == NULL) {
@@ -422,9 +425,10 @@ static const struct camera {
 	uint32_t        sensor;
 	const char      *name, *unique_id;
 	double          field_of_view, pixel_size;
-} cameras[2] = {
-	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 69.4, 1.008 },
-	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 77.3, 0.702 },
+} cameras[3] = {
+	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 71.7, 1.0 },
+	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 72.6, 1.0 },
+	{ 3, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:2", 95.9, 1.12 },
 };
 
 enum camera_stream_state {
@@ -1163,7 +1167,13 @@ annibale_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options,
 			close(fd);
 		}
 		/* FigFlashlight requests the back port without stream control on iOS 26. */
-		CMBaseObjectRef one = stream_create(allocator, &cameras[i], cameras[i].sensor == 1 ? port_back : port_front,
+		CFStringRef st_port = cameras[i].sensor == 1 ? port_back :
+		    (cameras[i].sensor == 3 ? port_back_uw : port_front);
+		if (st_port == NULL) {
+			if (torch_fd >= 0) close(torch_fd);
+			continue;
+		}
+		CMBaseObjectRef one = stream_create(allocator, &cameras[i], st_port,
 		    fd >= 0 ? &profile : NULL, torch_fd);
 		if (one != NULL) {
 			stream[nstreams++] = one;

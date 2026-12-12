@@ -4,6 +4,7 @@
 
 #define CAMERA_FRONT_PROFILE "/annibale/fw/camera-ov20b-front-mode4.tab"
 #define CAMERA_BACK_PROFILE "/annibale/fw/camera-ovx8000-wide-mode24.tab"
+#define CAMERA_UW_PROFILE "/annibale/fw/camera-ov08d10-uw-mode2.tab"
 
 /* close() releases the installed profile, so every device session installs it once. */
 static int
@@ -18,15 +19,18 @@ camera_native_open(uint32_t sensor, struct annibale_camera_profile *profile)
 	int source = -1, device = -1, error;
 	size_t offset = 0;
 
-	if (sensor != 1 && sensor != 2) {
+	if (sensor != 1 && sensor != 2 && sensor != 3) {
 		errno = ENOTSUP;
 		return -1;
 	}
-	uint32_t profile_bytes = sensor == 1 ? ANNIBALE_CAMERA_BACK_PROFILE_BYTES : ANNIBALE_CAMERA_FRONT_PROFILE_BYTES;
-	uint32_t mode = sensor == 1 ? 24u : 4u;
-	uint32_t capability = sensor == 1 ? ANNIBALE_CAM_INFO_FLAG_BACK_MODE24 : ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4;
+	uint32_t profile_bytes = sensor == 1 ? ANNIBALE_CAMERA_BACK_PROFILE_BYTES :
+	    (sensor == 3 ? ANNIBALE_CAMERA_UW_PROFILE_BYTES : ANNIBALE_CAMERA_FRONT_PROFILE_BYTES);
+	uint32_t mode = sensor == 1 ? 24u : (sensor == 3 ? 2u : 4u);
+	uint32_t capability = sensor == 1 ? ANNIBALE_CAM_INFO_FLAG_BACK_MODE24 :
+	    (sensor == 3 ? ANNIBALE_CAM_INFO_FLAG_UW_MODE2 : ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4);
 	packet.command.bytes = profile_bytes;
-	source = open(sensor == 1 ? CAMERA_BACK_PROFILE : CAMERA_FRONT_PROFILE, O_RDONLY);
+	source = open(sensor == 1 ? CAMERA_BACK_PROFILE :
+	    (sensor == 3 ? CAMERA_UW_PROFILE : CAMERA_FRONT_PROFILE), O_RDONLY);
 	if (source < 0) {
 		return -1;
 	}

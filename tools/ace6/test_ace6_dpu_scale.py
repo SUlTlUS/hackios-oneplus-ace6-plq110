@@ -89,6 +89,14 @@ int main(void) {
     assert(flip_config_scale(1320, 2868, 5376, FLIP_FOURCC_BGRA));
     assert(flip_rd(b0 + FLIP_SSPP_SRC_SIZE) == ((2868u << 16) | 660u));
     assert(flip_rd(b1 + FLIP_SSPP_SRC_SIZE) == ((2868u << 16) | 660u));
+    for (unsigned component = 0; component < 3; component++) {
+        const uint32_t lr[] = {FLIP_SSPP_SW_PIX_EXT_C0_LR, FLIP_SSPP_SW_PIX_EXT_C1C2_LR, FLIP_SSPP_SW_PIX_EXT_C3_LR};
+        const uint32_t req[] = {FLIP_SSPP_SW_PIX_EXT_C0_REQ, FLIP_SSPP_SW_PIX_EXT_C1C2_REQ, FLIP_SSPP_SW_PIX_EXT_C3_REQ};
+        assert(flip_rd(b0 + lr[component]) == 0u);
+        assert(flip_rd(b1 + lr[component]) == 0u);
+        assert(flip_rd(b0 + req[component]) == ((2868u << 16) | 660u));
+        assert(flip_rd(b1 + req[component]) == ((2868u << 16) | 660u));
+    }
     assert(flip_rd(q0 + FLIP_QSEED3_PHASE_INIT_Y_V) > 0u);
     int64_t step_h2 = flip_rd(q0 + FLIP_QSEED3_PHASE_STEP_Y_H);
     int64_t init_x0 = flip_rd(q0 + FLIP_QSEED3_PHASE_INIT_Y_H);
@@ -96,6 +104,11 @@ int main(void) {
     assert(((660LL << 21) + init_x1) - (init_x0 + 635LL * step_h2) == step_h2);
     assert(flip_config_scale(1320, 2868, 5376, FLIP_FOURCC_L10R));
     printf("[PASS] Pure downscale: 1320x2868 -> 1272x2800 (660+660, seam continuous)\n");
+
+    assert(flip_config_scale(1272, 2800, 5088, FLIP_FOURCC_BGRA));
+    assert(flip_rd(b0 + FLIP_SSPP_SW_PIX_EXT_C0_LR) == 0u);
+    assert(flip_rd(b1 + FLIP_SSPP_SW_PIX_EXT_C0_LR) == 0u);
+    assert(flip_rd(b0 + FLIP_SSPP_SW_PIX_EXT_C0_REQ) == ((2800u << 16) | 636u));
 
     /* K90 regression: 1206x2622 -> 1156x2510 */
     seed_panel(578u, 2510u);

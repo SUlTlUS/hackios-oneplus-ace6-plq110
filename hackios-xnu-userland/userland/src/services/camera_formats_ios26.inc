@@ -238,7 +238,7 @@ build_stream_formats(const struct annibale_camera_profile *profile, double field
 		for (int i = 0; i < 3; i++) {
 			list[nf++] = native_format(profile, sizes[i][0], sizes[i][1], field_of_view);
 		}
-		if (profile->sensor == 1) {
+		if (profile->sensor == 1 || profile->sensor == 3) {
 			specs = v57_back_specs;
 			nspecs = sizeof(v57_back_specs) / sizeof(v57_back_specs[0]);
 		} else if (profile->sensor == 2) {

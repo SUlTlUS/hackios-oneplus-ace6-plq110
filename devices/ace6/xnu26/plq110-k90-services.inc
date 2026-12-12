@@ -7,6 +7,7 @@ extern void annibale_haptic_init(void);
 extern void annibale_torch_init(void);
 extern void annibale_adsp_init(void);
 extern void annibale_audio_reach_init(void);
+extern void annibale_mic_init(void);
 extern void annibale_camera_init(void);
 extern void annibale_iris_init(void);
 extern void annibale_outbox_init(void);
@@ -25,6 +26,7 @@ plq110_k90_services_init(void)
 	annibale_torch_init();
 	annibale_adsp_init();
 	annibale_audio_reach_init();
+	annibale_mic_init();
 	annibale_camera_init();
 	annibale_iris_init();
 	annibale_lx_net_early();

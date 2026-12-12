@@ -555,6 +555,17 @@ def main():
             sys.executable, str(ROOT / "hackios-xnu-userland/userland/mkcameraresources.py"),
             str(cmcap_src), str(cmcap_dst),
         ], check=True)
+        # Ace 6: disable Audio Mix / Spatial / Stereo / WindNoise on Microphone so switching to Video
+        # does not spin up AudioRemixSessionManager (which deadlocks in SoundAnalysis without 4-mic input).
+        avc_p = cmcap_dst / "AVCaptureSession.plist"
+        if avc_p.is_file():
+            avc = plistlib.loads(avc_p.read_bytes())
+            for dev in avc.get("AVCaptureDevices", []):
+                if isinstance(dev, dict) and dev.get("mediaType") == "soun":
+                    for k in ("cinematicAudioCaptureSupported", "stereoAudioCaptureSupported", "windNoiseRemovalSupported"):
+                        if k in dev:
+                            dev[k] = False
+            avc_p.write_bytes(plistlib.dumps(avc, fmt=plistlib.FMT_BINARY))
         os.chmod(cmcap_dst.parent, 0o755)
         os.chmod(cmcap_dst, 0o755)
         dirs["/lib/CMCaptureResources"] = 0o755
@@ -578,10 +589,23 @@ def main():
         files["/fw/camera-ovx8000-wide-mode24.tab"] = (hashlib.sha256(back_tab_bytes).hexdigest(), 0o644)
         added.append("/fw/camera-ovx8000-wide-mode24.tab(imx906)")
 
-    # Stage Ace 6 RWCISP02 colour tuning (.isp) for rear IMX906 & front IMX471
+    # Stage Ace 6 rear ultra-wide OV08D10 Mode 2 RWCTAB03 into /fw/camera-ov08d10-uw-mode2.tab
+    uw_tab_src = ROOT / "out/ace6/inputs/plq110-cam-fw/camera-ov08d10-uw-mode2.tab"
+    if uw_tab_src.is_file():
+        uw_tab_bytes = uw_tab_src.read_bytes()
+        uw_tab_dst = root_dst / "fw/camera-ov08d10-uw-mode2.tab"
+        uw_tab_dst.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(uw_tab_dst.parent, 0o755)
+        uw_tab_dst.write_bytes(uw_tab_bytes)
+        os.chmod(uw_tab_dst, 0o644)
+        files["/fw/camera-ov08d10-uw-mode2.tab"] = (hashlib.sha256(uw_tab_bytes).hexdigest(), 0o644)
+        added.append("/fw/camera-ov08d10-uw-mode2.tab(ov08d10)")
+
+    # Stage Ace 6 RWCISP02 colour tuning (.isp) for rear IMX906, front IMX471 & rear UW OV08D10
     for src_name, dst_rel in (
         ("camera-imx906.isp", "/fw/camera-ovx8000.isp"),
         ("camera-imx471.isp", "/fw/camera-ov20b40.isp"),
+        ("camera-ov08d10.isp", "/fw/camera-ov08d10.isp"),
     ):
         isp_src = ROOT / "out/ace6/inputs/plq110-cam-fw" / src_name
         if isp_src.is_file():
@@ -593,6 +617,18 @@ def main():
             os.chmod(isp_dst, 0o644)
             files[dst_rel] = (hashlib.sha256(isp_bytes).hexdigest(), 0o644)
             added.append(f"{dst_rel}({src_name})")
+
+    # Stage Ace 6 Iris VPU v3.5 firmware into /fw/vpu35_4v.mbn
+    vpu_src = ROOT / "out/ace6/inputs/plq110-vpu-fw/vpu35_4v.mbn"
+    if vpu_src.is_file():
+        vpu_bytes = vpu_src.read_bytes()
+        vpu_dst = root_dst / "fw/vpu35_4v.mbn"
+        vpu_dst.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(vpu_dst.parent, 0o755)
+        vpu_dst.write_bytes(vpu_bytes)
+        os.chmod(vpu_dst, 0o644)
+        files["/fw/vpu35_4v.mbn"] = (hashlib.sha256(vpu_bytes).hexdigest(), 0o644)
+        added.append("/fw/vpu35_4v.mbn")
 
     # Replace /lib/libannibale-media.dylib with kCFNull-safe build
     media_bytes = build_patched_media_dylib(work)
@@ -621,11 +657,13 @@ def main():
         files["/etc/inject.conf"] = (hashlib.sha256(inj_bytes).hexdigest(), 0o644)
         added.append("/etc/inject.conf(+camv57)")
 
-    shutil.copy2(src_dir / "ace6-ios-md0.apfs", out / "ace6-ios-md0.apfs")
+    bbfw_md0 = ROOT / "out/ace6/mac-build/ios-volumes-bbfw-lrh5y69c/ace6-ios-md0.apfs"
+    shutil.copy2(bbfw_md0 if bbfw_md0.is_file() else (src_dir / "ace6-ios-md0.apfs"), out / "ace6-ios-md0.apfs")
     md1_img = out / "ace6-ios-md1.apfs"
+    md1_blocks = max(iv.MD1_BLOCKS, 4608)
     mk_out = lv._run([
         sys.executable, str(iv.APFS_TOOLS / "mkapfs.py"),
-        "-z", "--plain", "fw", "--blocks", str(iv.MD1_BLOCKS), "--time", str(iv.APFS_TIME),
+        "-z", "--plain", "fw", "--blocks", str(md1_blocks), "--time", str(iv.APFS_TIME),
         "-o", str(md1_img), f"PLQ110iOS={root_dst}",
     ]).decode(errors="replace").strip()
 

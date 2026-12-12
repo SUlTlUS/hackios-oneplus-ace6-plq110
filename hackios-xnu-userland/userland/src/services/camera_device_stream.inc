@@ -11,7 +11,7 @@ static CFDictionaryRef
 stream_module_info(const struct stream *s)
 {
 	CFMutableDictionaryRef m = (CFMutableDictionaryRef)new_dict();
-	int32_t sensor_id = s->camera->sensor == 1 ? 0x0904 : 0x0914;
+	int32_t sensor_id = s->camera->sensor == 1 ? 0x0904 : (s->camera->sensor == 3 ? 0x0972 : 0x0914);
 
 	put(m, "sensorID", number_i32(sensor_id));
 	put(m, "SensorID", number_i32(sensor_id));
@@ -439,7 +439,8 @@ attach_metadata(struct stream *s, struct output *out, CVPixelBufferRef pb, CFDic
 	}
 	m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
 	if (strncmp(out->name, "StillImage", 10) == 0) {
-		put(m, "SensorID", number_i32(s->camera->sensor == 1 ? 0x0904 : 0x0914));
+		int32_t sensor_id = s->camera->sensor == 1 ? 0x0904 : (s->camera->sensor == 3 ? 0x0972 : 0x0914);
+		put(m, "SensorID", number_i32(sensor_id));
 		if (env->exif_orientation != 0) {
 			put(m, "ExifOrientation", number_i32(env->exif_orientation));
 		}
@@ -712,7 +713,7 @@ still_dispatch(struct stream *s, struct still_job *j, const uint8_t *frame)
 #include "camera_device_worker.inc"
 
 /* Frames are read from the kernel from the graph's Start of a stream until its Stop. */
-#define MAX_STREAMS 2
+#define MAX_STREAMS 3
 static CMBaseObjectRef all_streams[MAX_STREAMS];
 static OSStatus stream_stop(CMBaseObjectRef o);
 

@@ -61,9 +61,9 @@ colour_temperature(const struct isp *isp)
  */
 enum { AF_WATCH, AF_STEADY, AF_SEARCH, AF_SETTLE };
 #define AF_NEAR         16              /* (off the stop at 0) */
-#define AF_FAR          700             /* (matches the module file's calibrated actuator region bound) */
+#define AF_FAR          930             /* (Ace 6 ktmMain_actuator totalSteps 0x03a2) */
 
-#define AF_LONG_MOVE    100             /* lens positions: a move this long takes a frame more to settle */
+#define AF_LONG_MOVE    300             /* closed-loop actuator settles quickly across medium moves */
 
 struct af {
 	int             state;
@@ -154,7 +154,7 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
     const uint8_t *pd_raw, const float window[4], bool locked)
 {
 	float level, sharpness;
-	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
+	unsigned needed = (af->state == AF_SEARCH) ? 1 : (f->gain >= 16 * f->gain_unity ? 2 : 1);
 
 	if (f->focus == ANNIBALE_CAMERA_NO_FOCUS) {
 		return;
@@ -188,12 +188,20 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 	switch (af->state) {
 	case AF_WATCH:
 		if (!locked && pd_ok && fabsf(pd.delta_dac) >= PDAF_DEFOCUS_TRIGGER_DAC) {
-			if (++af->pdaf_defocus >= 5u) {
+			if (++af->pdaf_defocus >= 2u) {
 				af->pdaf_defocus = 0;
-				af->state = AF_STEADY;
-				af->steady = 0;
-				af->last_sharpness = sharpness;
-				af->last_level = level;
+				af->now = false;
+				af->pdaf_mode = true;
+				af->pdaf_iter = 0;
+				af->state = AF_SEARCH;
+				af->steps = 0;
+				af->best = 0;
+				af->pos[0] = pd.target_dac;
+				af->sharp[0] = sharpness;
+				af->began = mach_absolute_time();
+				say("focus: pdaf start at %u -> %u (disp %.2f px, dcc %.2f, conf %u)",
+				    af->at, pd.target_dac, pd.disparity, pd.dcc, pd.confidence);
+				af_go(device, af, pd.target_dac);
 				return;
 			}
 		} else {
@@ -204,7 +212,7 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 			af->unlike = 0;
 			return;
 		}
-		if (af->sharpness > 0 && ++af->unlike < 30) {
+		if (af->sharpness > 0 && ++af->unlike < 6) {
 			return;
 		}
 		af->state = AF_STEADY;
@@ -220,11 +228,8 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 		}
 		af->last_sharpness = sharpness;
 		af->last_level = level;
-		if (af->steady < 10 && !af->now) {
-			return;
-		}
-		af->now = false;
 		if (pd_ok) {
+			af->now = false;
 			af->pdaf_mode = true;
 			af->pdaf_iter = 0;
 			af->state = AF_SEARCH;
@@ -238,6 +243,10 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 			af_go(device, af, pd.target_dac);
 			return;
 		}
+		if (af->steady < 2 && !af->now) {
+			return;
+		}
+		af->now = false;
 		af->pdaf_mode = false;
 		af_search(device, af);
 		return;
@@ -307,7 +316,7 @@ static void
 load_tuning(struct isp *isp, uint32_t sensor)
 {
 	/* by sensor number (cameras[] in camera_device.c), as build.sh names the file of each tuning */
-	static const char *const names[] = { NULL, "ovx8000", "ov20b40" };
+	static const char *const names[] = { NULL, "ovx8000", "ov20b40", "ov08d10" };
 	char path[96];
 
 	if (sensor >= sizeof(names) / sizeof(names[0]) || names[sensor] == NULL) {

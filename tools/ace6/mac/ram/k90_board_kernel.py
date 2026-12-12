@@ -288,6 +288,322 @@ annibale_audio_cdev_init(void)
         e.require(lines.count(old_reach) == 1, 'legacy annibale_audio_reach.o missing from kernel')
         lines[lines.index(old_reach)] = str(out / 'annibale_audio_reach.o')
 
+        # Ace 6 WCD939x analog microphone capture (AMIC1->ADC1->SWR_MIC4->TX_DEC1, AMIC5->ADC4->SWR_MIC9->TX_DEC0)
+        mic_rel = Path('bsd/dev/annibale/annibale_mic.c')
+        mic_src = (witness.SOURCE / mic_rel).read_text()
+        mic_src = resident.one(
+            mic_src,
+            '#include <sys/annibale_audio.h>',
+            '#include <sys/annibale_audio.h>\n#include <sys/annibale_rpmh.h>',
+        )
+        mic_src = resident.one(
+            mic_src,
+            'static vm_offset_t tlmm_base;',
+            'static vm_offset_t tlmm_base;\n'
+            'static volatile uint32_t *va_swrm_regs;\n'
+            'static uint8_t va_swrm_wcd_dev;\n'
+            'static uint8_t va_swrm_cmd_id = 1u;',
+        )
+        mic_src = resident.one(
+            mic_src,
+            'static bool\nmic_configure_dmic_pins(void)\n{\n'
+            '\tstatic const unsigned en_pins[] = { PIN_DMIC23_EN, PIN_DMIC01_EN };\n'
+            '\tstatic const struct {\n'
+            '\t\tunsigned pin;\n'
+            '\t\tbool is_clk;\n'
+            '\t} lpi_dmic_pins[] = {\n'
+            '\t\t{ 6u, true }, { 7u, false },\n'
+            '\t\t{ 8u, true }, { 9u, false },\n'
+            '\t\t{ 12u, true }, { 13u, false },\n'
+            '\t\t{ 17u, true }, { 18u, false }, /* dmic67 pair, present in the K90 dts */\n'
+            '\t};\n\n'
+            '\tif (tlmm_base == 0) {\n'
+            '\t\ttlmm_base = ml_io_map(TLMM_PHYS, TLMM_SIZE);\n'
+            '\t}\n'
+            '\tif (tlmm_base == 0) {\n'
+            '\t\tsay("TLMM mapping failed\\n");\n'
+            '\t\treturn false;\n'
+            '\t}\n'
+            '\tfor (unsigned i = 0; i < sizeof(en_pins) / sizeof(en_pins[0]); i++) {\n'
+            '\t\tvm_offset_t cfg_reg = tlmm_base + 0x1000UL * en_pins[i];\n'
+            '\t\tvm_offset_t io_reg = cfg_reg + 4UL;\n'
+            '\t\tuint32_t cfg = *(volatile uint32_t *)cfg_reg;\n'
+            '\t\tcfg = (cfg & ~0x3ffu) | (1u << 9) | (3u << 6) | 3u; /* GPIO output-high, 8 mA, pull-up */\n'
+            '\t\tif (cfg & (1u << 11)) {\n'
+            '\t\t\tcfg |= (1u << 12);\n'
+            '\t\t}\n'
+            '\t\t*(volatile uint32_t *)io_reg = 2u;\n'
+            '\t\t*(volatile uint32_t *)cfg_reg = cfg;\n'
+            '\t}\n'
+            '\t__builtin_arm_dsb(0xf);\n\n'
+            '\tvm_offset_t lpi_tlmm = ml_io_map(LPI_TLMM_PHYS, LPI_TLMM_SIZE);\n'
+            '\tif (lpi_tlmm == 0) {\n'
+            '\t\tsay("LPI TLMM mapping failed\\n");\n'
+            '\t\treturn false;\n'
+            '\t}\n'
+            '\tfor (unsigned i = 0; i < sizeof(lpi_dmic_pins) / sizeof(lpi_dmic_pins[0]); i++) {\n'
+            '\t\tvm_offset_t reg = lpi_tlmm + 0x1000UL * lpi_dmic_pins[i].pin;\n'
+            '\t\tuint32_t v = *(volatile uint32_t *)reg;\n'
+            '\t\tv = (v & ~0x3ffu) | (3u << 6) | (1u << 2); /* func 1, 8 mA, bias disable */\n'
+            '\t\tif (lpi_dmic_pins[i].is_clk) {\n'
+            '\t\t\tv |= (1u << 9);\n'
+            '\t\t\t*(volatile uint32_t *)(reg + 4UL) = 2u;\n'
+            '\t\t}\n'
+            '\t\t*(volatile uint32_t *)reg = v;\n'
+            '\t}',
+            'static bool\nmic_configure_dmic_pins(void)\n{\n'
+            '\t/* Ace 6 WCD939x power rails: ldob15 (1.8V), bobb1 (3.296V micbias), ldoi2 (1.2V px) */\n'
+            '\tbool r1 = annibale_rpmh_regulator("ldob15", 1800u, true, ANNIBALE_RPMH_MODE_HPM);\n'
+            '\tbool r2 = annibale_rpmh_regulator("bobb1", 3296u, true, ANNIBALE_RPMH_MODE_HPM);\n'
+            '\tbool r3 = annibale_rpmh_regulator("ldoi2", 1200u, true, ANNIBALE_RPMH_MODE_HPM);\n'
+            '\tsay("WCD939x rails ldob15=%d bobb1=%d ldoi2=%d\\n", r1 ? 1 : 0, r2 ? 1 : 0, r3 ? 1 : 0);\n'
+            '\tdelay_for_interval(5, NSEC_PER_MSEC);\n\n'
+            '\tif (tlmm_base == 0) {\n'
+            '\t\ttlmm_base = ml_io_map(TLMM_PHYS, TLMM_SIZE);\n'
+            '\t}\n'
+            '\tif (tlmm_base == 0) {\n'
+            '\t\tsay("TLMM mapping failed\\n");\n'
+            '\t\treturn false;\n'
+            '\t}\n'
+            '\t/* Release WCD939x reset (TLMM GPIO 101): pulse low 2 ms then drive high */\n'
+            '\t{\n'
+            '\t\tvm_offset_t cfg_reg = tlmm_base + 0x1000UL * 101u;\n'
+            '\t\tvm_offset_t io_reg = cfg_reg + 4UL;\n'
+            '\t\tuint32_t cfg = *(volatile uint32_t *)cfg_reg;\n'
+            '\t\tcfg = (cfg & ~0x3ffu) | (1u << 9) | (1u << 6); /* GPIO output, 4 mA, no pull */\n'
+            '\t\tif (cfg & (1u << 11)) {\n'
+            '\t\t\tcfg |= (1u << 12);\n'
+            '\t\t}\n'
+            '\t\t*(volatile uint32_t *)io_reg = 0u;\n'
+            '\t\t*(volatile uint32_t *)cfg_reg = cfg;\n'
+            '\t\t__builtin_arm_dsb(0xf);\n'
+            '\t\tdelay_for_interval(2, NSEC_PER_MSEC);\n'
+            '\t\t*(volatile uint32_t *)io_reg = 2u;\n'
+            '\t\t__builtin_arm_dsb(0xf);\n'
+            '\t\tdelay_for_interval(10, NSEC_PER_MSEC);\n'
+            '\t\tsay("WCD939x reset GPIO 101 released (io=%#x)\\n", *(volatile uint32_t *)io_reg);\n'
+            '\t}\n\n'
+            '\tvm_offset_t lpi_tlmm = ml_io_map(LPI_TLMM_PHYS, LPI_TLMM_SIZE);\n'
+            '\tif (lpi_tlmm == 0) {\n'
+            '\t\tsay("LPI TLMM mapping failed\\n");\n'
+            '\t\treturn false;\n'
+            '\t}',
+        )
+        wcd_helpers = '''
+static uint8_t
+mic_swr_next_id(void)
+{
+\tuint8_t id = va_swrm_cmd_id++;
+\tif (va_swrm_cmd_id >= 0x0fu) {
+\t\tva_swrm_cmd_id = 1u;
+\t}
+\treturn id;
+}
+
+static void
+mic_swr_wr(uint8_t dev, uint16_t reg, uint8_t val, uint8_t force_cid)
+{
+\tif (va_swrm_regs == NULL) {
+\t\treturn;
+\t}
+\tuint8_t cid = force_cid ? force_cid : mic_swr_next_id();
+\tuint32_t cmd = ((uint32_t)val << 24) | ((uint32_t)(dev & 0x0fu) << 20) |
+\t    ((uint32_t)(cid & 0x0fu) << 16) | (uint32_t)reg;
+\tva_swrm_regs[0x5020 / 4] = cmd;
+\t__builtin_arm_dsb(0xf);
+\tdelay_for_interval(200, NSEC_PER_USEC);
+}
+
+static bool
+mic_swr_rd(uint8_t dev, uint16_t reg, uint8_t *out)
+{
+\tif (va_swrm_regs == NULL) {
+\t\treturn false;
+\t}
+\tuint8_t cid = mic_swr_next_id();
+\tuint32_t cmd = (1u << 24) | ((uint32_t)(dev & 0x0fu) << 20) |
+\t    ((uint32_t)(cid & 0x0fu) << 16) | (uint32_t)reg;
+\tva_swrm_regs[0x5024 / 4] = cmd;
+\t__builtin_arm_dsb(0xf);
+\tfor (unsigned i = 0; i < 20u; i++) {
+\t\tdelay_for_interval(250, NSEC_PER_USEC);
+\t\tuint32_t v = va_swrm_regs[0x5040 / 4];
+\t\tif (((v >> 8) & 0x0fu) == cid) {
+\t\t\tif (out != NULL) {
+\t\t\t\t*out = (uint8_t)(v & 0xffu);
+\t\t\t}
+\t\t\treturn true;
+\t\t}
+\t}
+\treturn false;
+}
+
+static void
+mic_wcd939x_init(void)
+{
+\tif (va_swrm_regs == NULL || va_swrm_wcd_dev == 0) {
+\t\tsay("WCD939x TX slave not enumerated on VA SWRM\\n");
+\t\treturn;
+\t}
+\tuint8_t dev = va_swrm_wcd_dev;
+\tuint8_t id0 = 0, id1 = 0, id2 = 0, id3 = 0;
+\tbool r0 = mic_swr_rd(dev, 0x0050u, &id0);
+\tbool r1 = mic_swr_rd(dev, 0x0051u, &id1);
+\tbool r2 = mic_swr_rd(dev, 0x0052u, &id2);
+\tbool r3 = mic_swr_rd(dev, 0x0053u, &id3);
+\tsay("WCD939x dev=%u SCP_ID rd=%d%d%d%d %02x:%02x:%02x:%02x\\n",
+\t    dev, r0 ? 1 : 0, r1 ? 1 : 0, r2 ? 1 : 0, r3 ? 1 : 0, id0, id1, id2, id3);
+
+\t/* Verified Ace 6 Android A active handset-mic register sequence (AMIC1->ADC1, AMIC5->ADC4) */
+\tstatic const struct { uint16_t reg; uint8_t val; } wcd_seq[] = {
+\t\t{ 0x3001u, 0x80u }, { 0x3009u, 0x0cu }, { 0x300bu, 0x02u },
+\t\t{ 0x3402u, 0x01u }, { 0x3403u, 0x0eu }, { 0x3404u, 0x01u }, { 0x3406u, 0x03u },
+\t\t{ 0x3408u, 0x18u }, { 0x3409u, 0xf0u }, { 0x340bu, 0x55u },
+\t\t{ 0x340du, 0xfcu }, { 0x340eu, 0xfcu }, { 0x340fu, 0xfcu },
+\t\t{ 0x3410u, 0x01u }, { 0x3411u, 0x10u }, { 0x3417u, 0x1fu }, { 0x3457u, 0x02u },
+\t\t{ 0x345au, 0x0fu }, { 0x345bu, 0x06u },
+\t\t{ 0x345cu, 0x01u }, { 0x345du, 0x01u }, { 0x345eu, 0x01u }, { 0x345fu, 0x01u },
+\t\t/* MICBIAS1..4 (2.7V) & analog TX channel mux (CH1_AMIC1, CH4_AMIC5) */
+\t\t{ 0x3022u, 0x62u }, { 0x3023u, 0x22u }, { 0x3025u, 0x22u }, { 0x3026u, 0x62u },
+\t\t{ 0x300eu, 0x20u }, { 0x300fu, 0x0cu }, { 0x3010u, 0x2cu }, { 0x3011u, 0x00u },
+\t\t{ 0x3014u, 0x25u }, { 0x3015u, 0x09u },
+\t\t{ 0x306au, 0x50u }, { 0x306bu, 0xfau }, { 0x306cu, 0x01u }, { 0x306du, 0xa4u },
+\t\t{ 0x306eu, 0xfau }, { 0x306fu, 0x01u }, { 0x3070u, 0x24u }, { 0x3071u, 0xfau },
+\t\t{ 0x3072u, 0x81u }, { 0x3073u, 0x24u }, { 0x3074u, 0xfau }, { 0x3075u, 0x81u },
+\t\t{ 0x3076u, 0x24u },
+\t\t/* TX digital & SWR TX channel enable */
+\t\t{ 0x3120u, 0x02u }, { 0x3121u, 0x03u }, { 0x3122u, 0xe4u }, { 0x3123u, 0x0fu },
+\t\t{ 0x3127u, 0x01u }, { 0x3128u, 0x20u },
+\t\t/* WCD939x Slave DP1 (ADC1->SWR_MIC4) Bank 0 & Bank 1 */
+\t\t{ 0x0120u, 0x01u }, { 0x0122u, 0x01u }, { 0x0128u, 0x01u },
+\t\t{ 0x0130u, 0x01u }, { 0x0132u, 0x01u }, { 0x0138u, 0x01u },
+\t\t/* WCD939x Slave DP2 (ADC4->SWR_MIC9) Bank 0 & Bank 1 */
+\t\t{ 0x0220u, 0x02u }, { 0x0222u, 0x01u }, { 0x0228u, 0x02u },
+\t\t{ 0x0230u, 0x02u }, { 0x0232u, 0x01u }, { 0x0238u, 0x02u },
+\t};
+\tfor (unsigned i = 0; i < sizeof(wcd_seq) / sizeof(wcd_seq[0]); i++) {
+\t\tmic_swr_wr(dev, wcd_seq[i].reg, wcd_seq[i].val, 0u);
+\t}
+
+\t/* VA_SWRM Master DP3 (SWR_MIC4/AMIC1) & DP4 (SWR_MIC9/AMIC5) Bank 0 & Bank 1 */
+\tva_swrm_regs[0x1324 / 4] = 0x01000001u;
+\tva_swrm_regs[0x1328 / 4] = 0x01u;
+\tva_swrm_regs[0x1364 / 4] = 0x01000001u;
+\tva_swrm_regs[0x1368 / 4] = 0x01u;
+\tva_swrm_regs[0x1380 / 4] = 0x01u;
+\tva_swrm_regs[0x1384 / 4] = 0x01u;
+\tva_swrm_regs[0x1424 / 4] = 0x02000001u;
+\tva_swrm_regs[0x1428 / 4] = 0x02u;
+\tva_swrm_regs[0x1464 / 4] = 0x02000001u;
+\tva_swrm_regs[0x1468 / 4] = 0x02u;
+\tva_swrm_regs[0x1480 / 4] = 0x01u;
+\tva_swrm_regs[0x1484 / 4] = 0x01u;
+\tva_swrm_regs[0x104c / 4] = 0x01u;
+\t__builtin_arm_dsb(0xf);
+
+\t/* Broadcast SCP bank switch (dev=0xf, reg=0x0044, val=0x40, cid=0xf) */
+\tmic_swr_wr(0x0fu, 0x0044u, 0x40u, 0x0fu);
+\tdelay_for_interval(10, NSEC_PER_MSEC);
+
+\tuint8_t v_dp1 = 0, v_dp2 = 0, v_3127 = 0, v_3417 = 0;
+\t(void)mic_swr_rd(dev, 0x0120u, &v_dp1);
+\t(void)mic_swr_rd(dev, 0x0220u, &v_dp2);
+\t(void)mic_swr_rd(dev, 0x3127u, &v_3127);
+\t(void)mic_swr_rd(dev, 0x3417u, &v_3417);
+\tsay("WCD939x active readback: dp1=%#x dp2=%#x 3127=%#x 3417=%#x\\n",
+\t    v_dp1, v_dp2, v_3127, v_3417);
+}
+'''
+        mic_src = resident.one(
+            mic_src,
+            'static void mic_dump_regs(void);',
+            'static void mic_dump_regs(void);\n' + wcd_helpers,
+        )
+        mic_src = resident.one(
+            mic_src,
+            '\tsay("VA SWR slave status %#x, dev-ids", s[0x1090 / 4]);\n'
+            '\tfor (unsigned m = 0; m < 5u; m++) {\n'
+            '\t\tsay(" %u:%#x/%#x", m, s[(0x0530 + m * 8) / 4], s[(0x0534 + m * 8) / 4]);\n'
+            '\t}\n'
+            '\tsay("\\n");\n}',
+            '\tva_swrm_regs = s;\n'
+            '\t/* Give WCD939x TX slave up to 50 ms to finish auto-enumeration */\n'
+            '\tfor (unsigned w = 0; w < 50u && (s[0x1090 / 4] == 0u); w++) {\n'
+            '\t\tdelay_for_interval(1, NSEC_PER_MSEC);\n'
+            '\t}\n'
+            '\tsay("VA SWR slave status %#x, dev-ids", s[0x1090 / 4]);\n'
+            '\tva_swrm_wcd_dev = 0;\n'
+            '\tfor (unsigned m = 0; m < 5u; m++) {\n'
+            '\t\tuint32_t lo = s[(0x0530 + m * 8) / 4];\n'
+            '\t\tuint32_t hi = s[(0x0534 + m * 8) / 4];\n'
+            '\t\tsay(" %u:%#x/%#x", m, lo, hi);\n'
+            '\t\tif (m > 0u && (lo & 0x00ffffffu) == 0x00170223u) {\n'
+            '\t\t\tva_swrm_wcd_dev = (uint8_t)m;\n'
+            '\t\t}\n'
+            '\t}\n'
+            '\tif (va_swrm_wcd_dev == 0 && ((s[0x1090 / 4] >> 2) & 3u) != 0u) {\n'
+            '\t\tva_swrm_wcd_dev = 1u;\n'
+            '\t}\n'
+            '\tsay("\\n");\n'
+            '\tmic_wcd939x_init();\n'
+            '}',
+        )
+        mic_src = resident.one(
+            mic_src,
+            '\tregs[(tx + 4) / 4] = (1u << 7) | (2u << 5); /* DMIC select, 150 Hz HPF */\n'
+            '\tregs[tx / 4] = (1u << 5) | 4u;     /* TX CLK_EN, 48 kHz, unmuted */',
+            '\tif (swr && is_tx) {\n'
+            '\t\tregs[(tx + 4) / 4] = 0x10u;        /* SWR_MIC analog input (bit 7 = 0), HPF */\n'
+            '\t\tregs[(tx + 8) / 4] = 0x0bu;\n'
+            '\t} else {\n'
+            '\t\tregs[(tx + 4) / 4] = (1u << 7) | (2u << 5); /* DMIC select, 150 Hz HPF */\n'
+            '\t}\n'
+            '\tregs[tx / 4] = (1u << 5) | 4u;     /* TX CLK_EN, 48 kHz, unmuted */',
+        )
+        mic_src = resident.one(
+            mic_src,
+            '\tmic_setup_tx_macro(1, mic_dmic_sel, 0);',
+            '\t/* Ace 6 WCD939x handset-mic: DEC0 <- SWR_MIC9 (AMIC5), DEC1 <- SWR_MIC4 (AMIC1) */\n'
+            '\tmic_setup_tx_macro(0, 0x0au, 1);\n'
+            '\tmic_setup_tx_macro(1, 0x05u, 1);',
+        )
+        mic_src = resident.one(
+            mic_src,
+            '\t\tmic_last_bytes = valid_bytes;\n\t}',
+            '\t\tmic_last_bytes = valid_bytes;\n'
+            '\t\tstatic uint32_t live_periods, live_logs;\n'
+            '\t\tstatic int32_t win_lo = 32767, win_hi = -32768;\n'
+            '\t\tstatic uint32_t win_pk;\n'
+            '\t\tfor (uint32_t i = 0; i < valid_samples; i++) {\n'
+            '\t\t\tint32_t s = period_mono[i];\n'
+            '\t\t\tif (s < win_lo) win_lo = s;\n'
+            '\t\t\tif (s > win_hi) win_hi = s;\n'
+            '\t\t\tuint32_t a = s < 0 ? (uint32_t)-s : (uint32_t)s;\n'
+            '\t\t\tif (a > win_pk) win_pk = a;\n'
+            '\t\t}\n'
+            '\t\tif (++live_periods >= 50u && live_logs < 15u) {\n'
+            '\t\t\tlive_logs++;\n'
+            '\t\t\tsay("live stat #%u: bytes=%u win=%d..%d win_peak=%u max_peak=%u\\n",\n'
+            '\t\t\t    live_logs, valid_bytes, win_lo, win_hi, win_pk, mic_peak);\n'
+            '\t\t\tlive_periods = 0;\n'
+            '\t\t\twin_lo = 32767;\n'
+            '\t\t\twin_hi = -32768;\n'
+            '\t\t\twin_pk = 0;\n'
+            '\t\t}\n'
+            '\t}',
+        )
+        (bsd_dir / 'annibale_mic.c').write_text(mic_src)
+        mic_orig, mic_cwd, mic_args = launchd._recipe(db, cc, mic_rel, witness.DB.parent / 'bsd/DEVELOPMENT')
+        mic_cmd = list(mic_args)
+        mic_cmd[mic_cmd.index(mic_orig)] = str(bsd_dir / 'annibale_mic.c')
+        mic_cmd[mic_cmd.index('-o') + 1] = str(out / 'annibale_mic.o')
+        mic_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / mic_rel).parent),
+                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+        entry.ck.run_logged(mic_cmd, mic_cwd, env, out / 'annibale_mic.o.log')
+        old_mic = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_mic.o')
+        e.require(lines.count(old_mic) == 1, 'legacy annibale_mic.o missing from kernel')
+        lines[lines.index(old_mic)] = str(out / 'annibale_mic.o')
+
         # Ace 6 PMIH010X HV-Haptics (qcom,hv-haptics@f000: lra-period-us=5882, vmax-mv=1250, wf-vmax-mv=3600)
         hap_rel = Path('bsd/dev/annibale/annibale_haptic.c')
         hap_hdr_rel = Path('bsd/dev/annibale/annibale_haptic_data.h')
@@ -308,7 +624,7 @@ annibale_audio_cdev_init(void)
         e.require(lines.count(old_hap) == 1, 'legacy annibale_haptic.o missing from kernel')
         lines[lines.index(old_hap)] = str(out / 'annibale_haptic.o')
 
-        # Ace 6 LUN 0 + LUN 4 GPT read-only discovery in k90_ufs.o (exposes persist for RTC sync and modem_a/modem_b for ADSP)
+        # Ace 6 LUN 0 + LUN 4 + LUN 5 GPT read-only discovery in k90_ufs.o (exposes persist, modem_a/b, and modemst1/2/fsg for rmtfs)
         ufs_rw_rel = Path('bsd/dev/annibale/annibale_ufs_rw.inc')
         ufs_rw_src = (witness.SOURCE / ufs_rw_rel).read_text()
         lun4_helper = '''struct plq_ro_part {
@@ -317,7 +633,7 @@ annibale_audio_cdev_init(void)
 \tuint64_t start_byte;
 \tuint64_t size_byte;
 };
-static struct plq_ro_part plq_ro_parts[192];
+static struct plq_ro_part plq_ro_parts[256];
 static uint32_t plq_ro_part_count;
 
 static void
@@ -326,8 +642,8 @@ plq_gpt_scan_lun(uint32_t lun)
 \tif (!ufs_native_on) {
 \t\treturn;
 \t}
-\tbool have_lun = false;
-\tfor (uint32_t i = 0; i < ufs_parts; i++) {
+\tbool have_lun = (lun == 5u);
+\tfor (uint32_t i = 0; !have_lun && i < ufs_parts; i++) {
 \t\tif ((ufs_page->part[i].flags & BLOCK_PART_UNIT) != 0 && ufs_lun[i] == lun) {
 \t\t\thave_lun = true;
 \t\t\tbreak;
@@ -361,7 +677,7 @@ plq_gpt_scan_lun(uint32_t lun)
 \t}
 \tif (ufshc_read(lun, part_lba * 4096ULL, ent, table_bytes) == 0) {
 \t\tuint32_t added = 0;
-\t\tfor (uint32_t e = 0; e < num_entries && plq_ro_part_count < 192u; e++) {
+\t\tfor (uint32_t e = 0; e < num_entries && plq_ro_part_count < 256u; e++) {
 \t\t\tconst uint8_t *p = ent + e * entry_size;
 \t\t\tbool zero_guid = true;
 \t\t\tfor (unsigned k = 0; k < 16u; k++) {
@@ -398,6 +714,7 @@ plq_gpt_scan_all(void)
 {
 \tplq_gpt_scan_lun(0u);
 \tplq_gpt_scan_lun(4u);
+\tplq_gpt_scan_lun(5u);
 }
 
 int
@@ -426,6 +743,11 @@ annibale_ufs_part_read(const char *part_name, uint64_t offset, void *buf, uint64
         (bsd_dir / 'annibale_ufs_rw.inc').write_text(ufs_rw_src)
         k90_ufs_src = resident.one(
             ufs_raw.decode(),
+            '\tufshc_set_luns(mask);',
+            '\tmask |= (1u << 5); /* Ace 6: allow read-only LUN 5 access for modemst1/modemst2/fsg */\n\tufshc_set_luns(mask);',
+        )
+        k90_ufs_src = resident.one(
+            k90_ufs_src,
             '\t\t\tufs_native_writable(ufs_darwin_nvram_part);',
             '\t\t\tufs_native_writable(ufs_darwin_nvram_part);\n\t\t\tplq_gpt_scan_all();',
         )
@@ -464,9 +786,9 @@ annibale_ufs_part_read(const char *part_name, uint64_t offset, void *buf, uint64
         e.require(lines.count(old_adsp) == 1, 'legacy annibale_adsp.o missing from kernel')
         lines[lines.index(old_adsp)] = str(out / 'annibale_adsp.o')
 
-        # Ace 6 Stage 2 Camera: Front Sony IMX471 (ktmFront mode 1: 2304x1728@30fps, CSIPHY4 D-PHY)
-        # + Rear Main Sony IMX906 (ktmMain mode 10: 1728x1296@30fps, CSIPHY5 C-PHY, CCI0 M1 0x1a reg 0x0016=0x0906,
-        # PM8550VE@8 GPIO 5 SPMI ppid=0x088c reset, MCLK1 GPIO90, PM8010M ldom2/3/5/6/7)
+        # Ace 6 Stage 3 Camera: Front IMX471 (CSIPHY4) + Rear Main IMX906 (CSIPHY5)
+        # + Rear Ultra-Wide OV08D10 (ktmWide mode 2: 1600x1200@30fps, CSIPHY1 2-lane D-PHY,
+        # GPIO113/114 8-bit I2C 0x36 ID=0x5608, MCLK0 GPIO89, RST GPIO178, ldom4/ldom5/ldoi1)
         cam_rel = Path('bsd/dev/annibale/annibale_camera.c')
         cam_src = (witness.SOURCE / cam_rel).read_text()
         cam_src = resident.one(
@@ -481,14 +803,25 @@ annibale_ufs_part_read(const char *part_name, uint64_t offset, void *buf, uint64
             '\t\ttlmm_config_pin(GPIO_FRONT_MCLK4, 1, 0, 2, false, false);\n'
             '\t}',
             '\tif (tlmm_base != 0) {\n'
-            '\t\t/* Ace 6 Stage 2: CCI0 M1 (115/116), MCLK1 (90), MCLK4 (93), front reset (7). Rear reset is PM8550VE@8 GPIO5. */\n'
+            '\t\t/* Ace 6 Stage 3: CCI0 M1 (115/116), MCLK0 (89), MCLK1 (90), MCLK4 (93), UW reset (178), front reset (7). */\n'
             '\t\ttlmm_config_pin(GPIO_CCI0_M1_SDA, 1, 3, 2, false, false);\n'
             '\t\ttlmm_config_pin(GPIO_CCI0_M1_SCL, 1, 3, 2, false, false);\n'
+            '\t\ttlmm_config_pin(GPIO_UW_RESET, 0, 0, 2, true, false);\n'
             '\t\ttlmm_config_pin(GPIO_FRONT_RESET, 0, 0, 2, true, false);\n'
+            '\t\ttlmm_config_pin(GPIO_UW_MCLK0, 1, 0, 2, false, false);\n'
             '\t\ttlmm_config_pin(GPIO_WIDE_MCLK1, 1, 0, 2, false, false);\n'
             '\t\ttlmm_config_pin(GPIO_FRONT_MCLK4, 1, 0, 2, false, false);\n'
             '\t}\n'
             '\t(void)cam_wide_pmic_reset(false);',
+        )
+        cam_src = resident.one(
+            cam_src,
+            '\t\trcgr_enable_xo(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, MCLKCC_MCLK1_CFG_RCGR);\n'
+            '\t\t(void)cbcr_enable(mclkcc_base, MCLKCC_MCLK1_CBCR, true);',
+            '\t\trcgr_enable_xo(mclkcc_base, MCLKCC_MCLK0_CMD_RCGR, MCLKCC_MCLK0_CFG_RCGR);\n'
+            '\t\t(void)cbcr_enable(mclkcc_base, MCLKCC_MCLK0_CBCR, true);\n'
+            '\t\trcgr_enable_xo(mclkcc_base, MCLKCC_MCLK1_CMD_RCGR, MCLKCC_MCLK1_CFG_RCGR);\n'
+            '\t\t(void)cbcr_enable(mclkcc_base, MCLKCC_MCLK1_CBCR, true);',
         )
         cam_src = resident.one(
             cam_src,
@@ -511,6 +844,7 @@ annibale_ufs_part_read(const char *part_name, uint64_t offset, void *buf, uint64
             '\tif (tlmm_base != 0) {\n'
             '\t\tdelay_for_interval(3, NSEC_PER_MSEC);\n'
             '\t\t(void)cam_wide_pmic_reset(true);\n'
+            '\t\ttlmm_set_out(GPIO_UW_RESET, true);\n'
             '\t\ttlmm_set_out(GPIO_FRONT_RESET, true);\n'
             '\t\tdelay_for_interval(10, NSEC_PER_MSEC);\n'
             '\t}',
@@ -523,8 +857,40 @@ annibale_ufs_part_read(const char *part_name, uint64_t offset, void *buf, uint64
             '\t}',
             '\t(void)cam_wide_pmic_reset(false);\n'
             '\tif (tlmm_base != 0) {\n'
+            '\t\ttlmm_set_out(GPIO_UW_RESET, false);\n'
             '\t\ttlmm_set_out(GPIO_FRONT_RESET, false);\n'
             '\t}',
+        )
+        cam_src = cam_src.replace(
+            '\t\treg_wr(mclkcc_base, MCLKCC_MCLK1_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) & ~1u);',
+            '\t\treg_wr(mclkcc_base, MCLKCC_MCLK0_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK0_CBCR) & ~1u);\n'
+            '\t\treg_wr(mclkcc_base, MCLKCC_MCLK1_CBCR, reg_rd(mclkcc_base, MCLKCC_MCLK1_CBCR) & ~1u);',
+        )
+        cam_src = resident.one(
+            cam_src,
+            '\tsay("CPAS=0x%08x/0x%08x titan_top=%u smmu=%u wide=0x%04x@0x%02x(bus=%u) front=0x%04x@0x%02x ready\\n",\n'
+            '\t    cached_cpas_ver, cached_cpas_cap, titan_top_on ? 1u : 0u, cam_smmu_slot,\n'
+            '\t    wide_chip_id, wide_slave_addr, wide_bus_mode, front_chip_id, front_slave_addr);',
+            '\tsay("CPAS=0x%08x/0x%08x titan_top=%u smmu=%u wide=0x%04x@0x%02x(bus=%u) front=0x%04x@0x%02x uw=0x%04x@0x%02x ready\\n",\n'
+            '\t    cached_cpas_ver, cached_cpas_cap, titan_top_on ? 1u : 0u, cam_smmu_slot,\n'
+            '\t    wide_chip_id, wide_slave_addr, wide_bus_mode, front_chip_id, front_slave_addr, uw_chip_id, uw_slave_addr);',
+        )
+        cam_src = resident.one(
+            cam_src,
+            '\t\t\tif ((cmd.bytes != CAM_NATIVE_PROFILE_BYTES && cmd.bytes != CAM_BACK_PROFILE_BYTES) ||',
+            '\t\t\tif ((cmd.bytes != CAM_NATIVE_PROFILE_BYTES && cmd.bytes != CAM_BACK_PROFILE_BYTES && cmd.bytes != CAM_UW_PROFILE_BYTES) ||',
+        )
+        cam_src = resident.one(
+            cam_src,
+            '\t\tif (cam_native_back_mode24()) {\n'
+            '\t\t\tfl |= ANNIBALE_CAM_INFO_FLAG_BACK_MODE24;\n'
+            '\t\t}',
+            '\t\tif (cam_native_back_mode24()) {\n'
+            '\t\t\tfl |= ANNIBALE_CAM_INFO_FLAG_BACK_MODE24;\n'
+            '\t\t}\n'
+            '\t\tif (cam_native_uw_mode2()) {\n'
+            '\t\t\tfl |= (1u << 8);\n'
+            '\t\t}',
         )
         cam_src = resident.one(
             cam_src,
@@ -540,7 +906,39 @@ annibale_ufs_part_read(const char *part_name, uint64_t offset, void *buf, uint64
         cam_hw_src = resident.one(
             cam_hw_src,
             '#define CSIPHY3_PHYS            0x0adaf000UL',
+            '#define CSIPHY1_PHYS            0x0adab000UL    /* Ace 6 rear UW OV08D10 uses CSIPHY1 */\n'
+            '#define CSIPHY1_SIZE            0x00002000UL\n'
             '#define CSIPHY3_PHYS            0x0adb3000UL    /* Ace 6 rear IMX906 uses CSIPHY5 */',
+        )
+        cam_hw_src = resident.one(
+            cam_hw_src,
+            '#define MCLKCC_MCLK1_CMD_RCGR           0x401cu',
+            '#define MCLKCC_MCLK0_CMD_RCGR           0x4000u\n'
+            '#define MCLKCC_MCLK0_CFG_RCGR           0x4004u\n'
+            '#define MCLKCC_MCLK0_CBCR               0x4018u\n'
+            '#define MCLKCC_MCLK1_CMD_RCGR           0x401cu',
+        )
+        cam_hw_src = resident.one(
+            cam_hw_src,
+            '#define GPIO_WIDE_MCLK1                 90u     /* cam_mclk (func 1): Rear Wide OV50E */',
+            '#define GPIO_UW_MCLK0                   89u     /* cam_mclk0 (func 1): Rear UW OV08D10 */\n'
+            '#define GPIO_UW_RESET                   178u    /* CAM_RESET0: Rear UW OV08D10 */\n'
+            '#define GPIO_CCI0_M0_SDA                113u    /* cci_i2c_sda0 / GPIO OD I2C */\n'
+            '#define GPIO_CCI0_M0_SCL                114u    /* cci_i2c_scl0 / GPIO OD I2C */\n'
+            '#define GPIO_WIDE_MCLK1                 90u     /* cam_mclk (func 1): Rear Wide OV50E */',
+        )
+        cam_hw_src = resident.one(
+            cam_hw_src,
+            'static uint16_t wide_chip_id = 0;\n'
+            'static uint16_t front_chip_id = 0;\n'
+            'static uint8_t wide_slave_addr = 0x36u;\n'
+            'static uint8_t front_slave_addr = 0x10u;',
+            'static uint16_t wide_chip_id = 0;\n'
+            'static uint16_t front_chip_id = 0;\n'
+            'static uint16_t uw_chip_id = 0;\n'
+            'static uint8_t wide_slave_addr = 0x36u;\n'
+            'static uint8_t front_slave_addr = 0x10u;\n'
+            'static uint8_t uw_slave_addr = 0x36u;',
         )
         cam_hw_src = resident.one(
             cam_hw_src,
@@ -554,13 +952,14 @@ annibale_ufs_part_read(const char *part_name, uint64_t offset, void *buf, uint64
             '\t{ "ldob8",  3104u, ANNIBALE_RPMH_MODE_HPM,  true  }, /* pm_humu_l8: rear wide VCM AF (3.104 V, enabled only by back sensor sequence) */\n'
             '};',
             'static const struct cam_vrm_rail cam_vrm_rails[] = {\n'
-            '\t/* Ace 6 Stage 2 PM8010M rails: front IMX471 (l1/l4/l5) + rear IMX906 (l2/l3/l5/l6/l7) */\n'
+            '\t/* Ace 6 Stage 3 rails: front IMX471 (l1/l4/l5) + rear IMX906 (l2/l3/l5/l6/l7) + rear UW OV08D10 (l4/l5/ldoi1) */\n'
             '\t{ "ldom5",  1800u, ANNIBALE_RPMH_MODE_NONE, false },\n'
             '\t{ "ldom1",  1050u, ANNIBALE_RPMH_MODE_HPM,  false },\n'
             '\t{ "ldom4",  2800u, ANNIBALE_RPMH_MODE_NONE, false },\n'
             '\t{ "ldom2",  1100u, ANNIBALE_RPMH_MODE_HPM,  false },\n'
             '\t{ "ldom3",  2800u, ANNIBALE_RPMH_MODE_NONE, false },\n'
             '\t{ "ldom6",  1800u, ANNIBALE_RPMH_MODE_NONE, false },\n'
+            '\t{ "ldoi1",  1200u, ANNIBALE_RPMH_MODE_HPM,  false },\n'
             '\t{ "ldom7",  2800u, ANNIBALE_RPMH_MODE_NONE, true  },\n'
             '};',
         )
@@ -638,6 +1037,48 @@ cam_wide_pmic_reset(bool high)
 }
 
 #define WIDE_SENSOR_SLAVE7            0x1au
+#define UW_SENSOR_SLAVE7              0x36u
+#define UW_SENSOR_ID_EXPECTED         0x5608u
+
+static bool
+od_i2c_read16_reg8(uint32_t sda_pin, uint32_t scl_pin, uint8_t slave7, uint8_t reg, uint16_t *out_val)
+{
+	if (!od_i2c_start(sda_pin, scl_pin)) {
+		return false;
+	}
+	if (!od_i2c_tx_byte(sda_pin, scl_pin, (uint8_t)((slave7 << 1) | 0u)) ||
+	    !od_i2c_tx_byte(sda_pin, scl_pin, reg) ||
+	    !od_i2c_start(sda_pin, scl_pin) ||
+	    !od_i2c_tx_byte(sda_pin, scl_pin, (uint8_t)((slave7 << 1) | 1u))) {
+		od_i2c_stop(sda_pin, scl_pin);
+		return false;
+	}
+	uint8_t hi = 0, lo = 0;
+	bool ok = od_i2c_rx_byte(sda_pin, scl_pin, true, &hi) &&
+	    od_i2c_rx_byte(sda_pin, scl_pin, false, &lo);
+	od_i2c_stop(sda_pin, scl_pin);
+	if (ok) {
+		*out_val = (uint16_t)(((uint16_t)hi << 8) | lo);
+	}
+	return ok;
+}
+
+static bool
+uw_probe_id(uint16_t *out_id)
+{
+	if (tlmm_base == 0) {
+		return false;
+	}
+	tlmm_config_pin(GPIO_CCI0_M0_SDA, 0, 3, 2, false, false);
+	tlmm_config_pin(GPIO_CCI0_M0_SCL, 0, 3, 2, false, false);
+	od_i2c_sda(GPIO_CCI0_M0_SDA, true);
+	(void)od_i2c_scl_high(GPIO_CCI0_M0_SCL);
+	delay_for_interval(50, NSEC_PER_USEC);
+	if (!od_i2c_write_bytes(GPIO_CCI0_M0_SDA, GPIO_CCI0_M0_SCL, UW_SENSOR_SLAVE7, 0xfdu, 0x00u, 0u, 2u)) {
+		return false;
+	}
+	return od_i2c_read16_reg8(GPIO_CCI0_M0_SDA, GPIO_CCI0_M0_SCL, UW_SENSOR_SLAVE7, 0x00u, out_id);
+}
 '''
         cam_hw_src = resident.one(
             cam_hw_src,
@@ -729,11 +1170,23 @@ cam_wide_pmic_reset(bool high)
             '\t\t\t    tlmm_get_in(GPIO_CCI0_M1_SDA) ? 1u : 0u,\n'
             '\t\t\t    tlmm_get_in(GPIO_CCI0_M1_SCL) ? 1u : 0u, id);\n'
             '\t\t}\n'
+            '\t}\n'
+            '\tuw_chip_id = 0;\n'
+            '\tif (uw_probe_id(&id) && id == UW_SENSOR_ID_EXPECTED) {\n'
+            '\t\tuw_chip_id = id;\n'
+            '\t\tuw_slave_addr = UW_SENSOR_SLAVE7;\n'
+            '\t\tsay("GPIO113/114 I2C rear ultra-wide OV08D10 matched at 0x%02x: chip_id=0x%04x\\n", UW_SENSOR_SLAVE7, id);\n'
             '\t}',
         )
         (bsd_dir / 'annibale_camera_hw.inc').write_text(cam_hw_src)
 
         cam_prof_src = (witness.SOURCE / 'bsd/dev/annibale/annibale_camera_profile.inc').read_text()
+        cam_prof_src = resident.one(
+            cam_prof_src,
+            '#define CAM_BACK_PROFILE_BYTES ANNIBALE_CAMERA_BACK_PROFILE_BYTES',
+            '#define CAM_BACK_PROFILE_BYTES ANNIBALE_CAMERA_BACK_PROFILE_BYTES\n'
+            '#define CAM_UW_PROFILE_BYTES 2456u',
+        )
         cam_prof_src = resident.one(
             cam_prof_src,
             '\tstatic const uint8_t expected[SHA256_DIGEST_LENGTH] = {\n'
@@ -764,9 +1217,65 @@ cam_wide_pmic_reset(bool high)
             '\t\t0x72, 0x95, 0x33, 0x1d, 0x95, 0xde, 0x96, 0x44,\n'
             '\t\t0x95, 0x7e, 0xf1, 0x61, 0xe0, 0x2b, 0x1d, 0xeb,\n'
             '\t\t0xc9, 0x96, 0xd2, 0x88, 0x8f, 0x98, 0x79, 0xf8,\n'
+            '\t};\n'
+            '\tstatic const uint8_t expected_uw[SHA256_DIGEST_LENGTH] = {\n'
+            '\t\t/* Ace 6 Rear UW OV08D10 (ktmWideF sub_id 0x4610) mode 2 (1600x1200@30fps, 2456 B RWCTAB03) */\n'
+            '\t\t0xc1, 0x65, 0x82, 0x9c, 0x5b, 0xcd, 0xdd, 0xfa,\n'
+            '\t\t0xab, 0xb5, 0x2b, 0xcb, 0x53, 0xd2, 0x81, 0x93,\n'
+            '\t\t0xd4, 0x09, 0x98, 0x10, 0x5b, 0x81, 0xd3, 0xce,\n'
+            '\t\t0x22, 0xd1, 0xd8, 0xd4, 0x6d, 0x79, 0xdf, 0x9c,\n'
             '\t};',
         )
+        cam_prof_src = resident.one(
+            cam_prof_src,
+            '\tif (data == NULL || (bytes != CAM_NATIVE_PROFILE_BYTES && bytes != CAM_BACK_PROFILE_BYTES) ||',
+            '\tif (data == NULL || (bytes != CAM_NATIVE_PROFILE_BYTES && bytes != CAM_BACK_PROFILE_BYTES && bytes != CAM_UW_PROFILE_BYTES) ||',
+        )
+        cam_prof_src = resident.one(
+            cam_prof_src,
+            '\tconst uint8_t *selected = profile->sensor == 1u ? expected_back : expected;',
+            '\tconst uint8_t *selected = profile->sensor == 1u ? expected_back : (profile->sensor == 3u ? expected_uw : expected);',
+        )
+        cam_prof_src = resident.one(
+            cam_prof_src,
+            '#define CAM_NATIVE_PD_WIDTH     2560u\n'
+            '#define CAM_NATIVE_PD_HEIGHT    480u\n'
+            '#define CAM_NATIVE_PD_STRIDE    3200u       /* 2560 * 10 / 8 (MIPI RAW10) */',
+            '#define CAM_NATIVE_PD_WIDTH     1728u       /* Ace 6 IMX906 Mode 10 PDConfigData[10] */\n'
+            '#define CAM_NATIVE_PD_HEIGHT    324u\n'
+            '#define CAM_NATIVE_PD_STRIDE    2160u       /* 1728 * 10 / 8 (MIPI RAW10, 16B aligned) */',
+        )
         (bsd_dir / 'annibale_camera_profile.inc').write_text(cam_prof_src)
+
+        cam_pdaf_src = (witness.SOURCE / 'bsd/dev/annibale/annibale_camera_pdaf.inc').read_text()
+        cam_pdaf_src = resident.one(
+            cam_pdaf_src,
+            '#define CAM_EEPROM_SLAVE7         0x51u',
+            '#define CAM_EEPROM_SLAVE7         0x50u       /* Ace 6 ktmMain_eeprom (0xa0 >> 1) */',
+        )
+        cam_pdaf_src = resident.one(
+            cam_pdaf_src,
+            '\t/* VC=1, DT=0x2b (RAW10): decode 2, packing 1, timestamp strobe 2. */\n'
+            '\tuint32_t path = (1u << 22) | (0x2bu << 16) | (2u << 12) | (1u << 6) | (2u << 8);',
+            '\t/* Ace 6 IMX906 Mode 10: VC=0, DT=0x30 (RAW10 PD): decode 2, packing 1, timestamp strobe 2. */\n'
+            '\tuint32_t path = (0u << 22) | (0x30u << 16) | (2u << 12) | (1u << 6) | (2u << 8);',
+        )
+        cam_pdaf_src = resident.one(
+            cam_pdaf_src,
+            '\t\tsay("eeprom: gt24p128f %u B vendor=%#02x af=%u/%u pd_hdr=%#x/%ux%u dcc_h0=%#x dcc_v0=%#x\\n",\n'
+            '\t\t    CAM_EEPROM_CACHE_BYTES, cam_eeprom_cache[0x0001u],\n'
+            '\t\t    cam_eeprom_u16_be(0x002du), cam_eeprom_u16_be(0x0031u),\n'
+            '\t\t    cam_eeprom_u16_be(0x0eedu), cam_eeprom_u16_be(0x0eefu), cam_eeprom_u16_be(0x0ef1u),\n'
+            '\t\t    cam_eeprom_u16_be(0x126du), cam_eeprom_u16_be(0x1713u));',
+            '\t\tsay("eeprom: ktmMain 0x50 %u B id=%#04x af92=%#04x/%#04x af538=%#04x/%#04x gmL940=%#04x/%#04x gmRafa=%#04x/%#04x dccCc0=%#04x/%#04x\\n",\n'
+            '\t\t    CAM_EEPROM_CACHE_BYTES, cam_eeprom_u16_be(0x0000u),\n'
+            '\t\t    cam_eeprom_u16_be(0x0092u), cam_eeprom_u16_be(0x0096u),\n'
+            '\t\t    cam_eeprom_u16_be(0x0538u), cam_eeprom_u16_be(0x053cu),\n'
+            '\t\t    cam_eeprom_u16_be(0x0940u), cam_eeprom_u16_be(0x0942u),\n'
+            '\t\t    cam_eeprom_u16_be(0x0afau), cam_eeprom_u16_be(0x0afcu),\n'
+            '\t\t    cam_eeprom_u16_be(0x0cc0u), cam_eeprom_u16_be(0x0cc2u));',
+        )
+        (bsd_dir / 'annibale_camera_pdaf.inc').write_text(cam_pdaf_src)
 
         cam_exp_src = (witness.SOURCE / 'bsd/dev/annibale/annibale_camera_exposure.inc').read_text()
         cam_exp_src = resident.one(
@@ -807,6 +1316,13 @@ cam_wide_pmic_reset(bool high)
         )
         cam_exp_src = resident.one(
             cam_exp_src,
+            '#define OVX8000_FOCUS_DEFAULT   275u\n'
+            '#define OVX8000_FOCUS_MAX       700u',
+            '#define OVX8000_FOCUS_DEFAULT   400u /* Ace 6 ktmMain_actuator initialCode 0x0190 */\n'
+            '#define OVX8000_FOCUS_MAX       930u /* Ace 6 ktmMain_actuator totalSteps 0x03a2 */',
+        )
+        cam_exp_src = resident.one(
+            cam_exp_src,
             '\treturn p != NULL && p->sensor == 2u && p->mode == 4u &&\n'
             '\t       p->width == 2592u && p->height == 1458u;',
             '\treturn p != NULL && p->sensor == 2u && p->mode == 4u &&\n'
@@ -821,6 +1337,77 @@ cam_wide_pmic_reset(bool high)
         )
         cam_exp_src = resident.one(
             cam_exp_src,
+            'static void\ncam_native_exposure_invalidate(void)',
+            '#define OV08D10_M2_FLL_MIN      2541u\n'
+            '#define OV08D10_M2_FLL_MAX      5082u\n'
+            '#define OV08D10_M2_MARGIN       16u\n'
+            '#define OV08D10_M2_LINE_NS      13114u\n'
+            '#define OV08D10_M2_GAIN_UNITY   256u\n'
+            '#define OV08D10_M2_GAIN_DEFAULT 768u\n'
+            '#define OV08D10_M2_GAIN_MAX     3968u\n'
+            '#define OV08D10_M2_BLACK_10BIT  64u\n\n'
+            'static bool\ncam_native_is_ov08d10_m2(const struct annibale_camera_profile *p)\n'
+            '{\n'
+            '\treturn p != NULL && p->sensor == 3u && p->mode == 2u &&\n'
+            '\t       p->width == 1600u && p->height == 1200u;\n'
+            '}\n\n'
+            'static void\ncam_native_exposure_invalidate(void)',
+        )
+        cam_exp_src = resident.one(
+            cam_exp_src,
+            '\t} else {\n'
+            '\t\tcam_native_exposure_reset();\n'
+            '\t}',
+            '\t} else if (cam_native_is_ov08d10_m2(p)) {\n'
+            '\t\tcam_native_frame_lines = OV08D10_M2_FLL_MIN;\n'
+            '\t\tcam_native_exposure_lines = OV08D10_M2_FLL_MIN - OV08D10_M2_MARGIN;\n'
+            '\t\tcam_native_gain = OV08D10_M2_GAIN_DEFAULT;\n'
+            '\t} else {\n'
+            '\t\tcam_native_exposure_reset();\n'
+            '\t}',
+        )
+        cam_exp_src = resident.one(
+            cam_exp_src,
+            '\t\tcam_native_gain = MIN(MAX(gain, OVX8000_M24_GAIN_UNITY), OVX8000_M24_GAIN_MAX);\n'
+            '\t\treturn true;\n'
+            '\t}\n'
+            '\treturn false;',
+            '\t\tcam_native_gain = MIN(MAX(gain, OVX8000_M24_GAIN_UNITY), OVX8000_M24_GAIN_MAX);\n'
+            '\t\treturn true;\n'
+            '\t}\n'
+            '\tif (cam_native_is_ov08d10_m2(p)) {\n'
+            '\t\tuint32_t fll = frame_lines >= OV08D10_M2_FLL_MIN ?\n'
+            '\t\t    MIN(frame_lines, OV08D10_M2_FLL_MAX) : OV08D10_M2_FLL_MIN;\n'
+            '\t\tuint32_t max_lines = fll - OV08D10_M2_MARGIN;\n'
+            '\t\tcam_native_frame_lines = fll;\n'
+            '\t\tcam_native_exposure_lines = MIN(MAX(lines, 4u), max_lines);\n'
+            '\t\tcam_native_gain = MIN(MAX(gain, OV08D10_M2_GAIN_UNITY), OV08D10_M2_GAIN_MAX);\n'
+            '\t\treturn true;\n'
+            '\t}\n'
+            '\treturn false;',
+        )
+        cam_exp_src = resident.one(
+            cam_exp_src,
+            '\t\tf->focus = cam_native_shown[1][3];\n'
+            '\t}\n'
+            '}',
+            '\t\tf->focus = cam_native_shown[1][3];\n'
+            '\t} else if (cam_native_is_ov08d10_m2(p)) {\n'
+            '\t\tf->black = OV08D10_M2_BLACK_10BIT;\n'
+            '\t\tf->exposure_lines = lines;\n'
+            '\t\tf->line_ns = OV08D10_M2_LINE_NS;\n'
+            '\t\tf->gain = gain;\n'
+            '\t\tf->gain_unity = OV08D10_M2_GAIN_UNITY;\n'
+            '\t\tf->gain_max = OV08D10_M2_GAIN_MAX;\n'
+            '\t\tf->frame_lines = frame_lines;\n'
+            '\t\tf->frame_lines_min = OV08D10_M2_FLL_MIN;\n'
+            '\t\tf->frame_lines_max = OV08D10_M2_FLL_MAX;\n'
+            '\t\tf->margin = OV08D10_M2_MARGIN;\n'
+            '\t}\n'
+            '}',
+        )
+        cam_exp_src = resident.one(
+            cam_exp_src,
             '\t\tcam_native_gain = OVX8000_M24_GAIN_UNITY;',
             '\t\tcam_native_gain = 1024u; /* Ace 6 IMX906 4x initial gain for bright first preview frame */',
         )
@@ -832,9 +1419,54 @@ cam_wide_pmic_reset(bool high)
             '#define CAMCC_PHY3_TIMER_CMD     0x10064u\n'
             '#define CAMCC_PHY3_TIMER_CBCR    0x1007cu\n'
             '#define CAMCC_PHY3_RX_CBCR       0x10080u',
+            '#define CAMCC_PHY1_TIMER_CMD     0x10024u /* Ace 6 CSIPHY1 (rear UW OV08D10) */\n'
+            '#define CAMCC_PHY1_TIMER_CBCR    0x1003cu /* Ace 6 CSIPHY1 */\n'
+            '#define CAMCC_PHY1_RX_CBCR       0x10040u /* Ace 6 CSIPHY1 */\n'
             '#define CAMCC_PHY3_TIMER_CMD     0x100a4u /* Ace 6 CSIPHY5 */\n'
             '#define CAMCC_PHY3_TIMER_CBCR    0x100bcu /* Ace 6 CSIPHY5 */\n'
             '#define CAMCC_PHY3_RX_CBCR       0x100c0u /* Ace 6 CSIPHY5 */',
+        )
+        cam_clk_src = resident.one(
+            cam_clk_src,
+            '\tbool back = cam_profile->sensor == 1u;\n'
+            '\tcam_native_rcgs[4].command = back ? CAMCC_PHY3_TIMER_CMD : CAMCC_PHY4_TIMER_CMD;\n'
+            '\tcam_native_branches[3] = back ? CAMCC_PHY3_TIMER_CBCR : CAMCC_PHY4_TIMER_CBCR;\n'
+            '\tcam_native_branches[4] = back ? CAMCC_PHY3_RX_CBCR : CAMCC_PHY4_RX_CBCR;',
+            '\tbool back = cam_profile->sensor == 1u;\n'
+            '\tbool uw = cam_profile->sensor == 3u;\n'
+            '\tcam_native_rcgs[4].command = back ? CAMCC_PHY3_TIMER_CMD : (uw ? CAMCC_PHY1_TIMER_CMD : CAMCC_PHY4_TIMER_CMD);\n'
+            '\tcam_native_branches[3] = back ? CAMCC_PHY3_TIMER_CBCR : (uw ? CAMCC_PHY1_TIMER_CBCR : CAMCC_PHY4_TIMER_CBCR);\n'
+            '\tcam_native_branches[4] = back ? CAMCC_PHY3_RX_CBCR : (uw ? CAMCC_PHY1_RX_CBCR : CAMCC_PHY4_RX_CBCR);',
+        )
+        cam_clk_src = resident.one(
+            cam_clk_src,
+            'static bool\n'
+            'cam_native_sensor_power(bool up)\n'
+            '{\n'
+            '\tbool back = cam_profile->sensor == 1u;\n'
+            '\tconst struct annibale_camera_power *power = cam_profile_power(up);\n'
+            '\tuint32_t count = up ? cam_profile->up_count : cam_profile->down_count;\n'
+            '\tfor (uint32_t i = 0; i < count; i++) {\n'
+            '\t\tbool ok;\n'
+            '\t\tswitch (power[i].type) {\n'
+            '\t\tcase 0: {\n'
+            '\t\t\tuint32_t command = back ? MCLKCC_MCLK1_CMD_RCGR : MCLKCC_MCLK4_CMD_RCGR;\n'
+            '\t\t\tuint32_t config = command + 4u;\n'
+            '\t\t\tuint32_t branch = back ? MCLKCC_MCLK1_CBCR : MCLKCC_MCLK4_CBCR;',
+            'static bool\n'
+            'cam_native_sensor_power(bool up)\n'
+            '{\n'
+            '\tbool back = cam_profile->sensor == 1u;\n'
+            '\tbool uw = cam_profile->sensor == 3u;\n'
+            '\tconst struct annibale_camera_power *power = cam_profile_power(up);\n'
+            '\tuint32_t count = up ? cam_profile->up_count : cam_profile->down_count;\n'
+            '\tfor (uint32_t i = 0; i < count; i++) {\n'
+            '\t\tbool ok;\n'
+            '\t\tswitch (power[i].type) {\n'
+            '\t\tcase 0: {\n'
+            '\t\t\tuint32_t command = back ? MCLKCC_MCLK1_CMD_RCGR : (uw ? MCLKCC_MCLK0_CMD_RCGR : MCLKCC_MCLK4_CMD_RCGR);\n'
+            '\t\t\tuint32_t config = command + 4u;\n'
+            '\t\t\tuint32_t branch = back ? MCLKCC_MCLK1_CBCR : (uw ? MCLKCC_MCLK0_CBCR : MCLKCC_MCLK4_CBCR);',
         )
         cam_clk_src = resident.one(
             cam_clk_src,
@@ -888,10 +1520,16 @@ cam_wide_pmic_reset(bool high)
             '\t\t\tok = annibale_rpmh_regulator(back ? "ldom3" : "ldom4", 2800u, power[i].value != 0, ANNIBALE_RPMH_MODE_NONE);\n'
             '\t\t\tbreak;\n'
             '\t\tcase 2:\n'
-            '\t\t\tok = power[i].value == 0 || power[i].value == 1u || power[i].value == (back ? 1100000u : 1050000u);\n'
-            '\t\t\tok = ok && annibale_rpmh_regulator(back ? "ldom2" : "ldom1", back ? 1100u : 1050u,\n'
-            '\t\t\t    power[i].value != 0,\n'
-            '\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);\n'
+            '\t\t\tif (uw) {\n'
+            '\t\t\t\tok = power[i].value == 0 || power[i].value == 1u || power[i].value == 1200000u;\n'
+            '\t\t\t\tok = ok && annibale_rpmh_regulator("ldoi1", 1200u, up,\n'
+            '\t\t\t\t    up ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);\n'
+            '\t\t\t} else {\n'
+            '\t\t\t\tok = power[i].value == 0 || power[i].value == 1u || power[i].value == (back ? 1100000u : 1050000u);\n'
+            '\t\t\t\tok = ok && annibale_rpmh_regulator(back ? "ldom2" : "ldom1", back ? 1100u : 1050u,\n'
+            '\t\t\t\t    power[i].value != 0,\n'
+            '\t\t\t\t    power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);\n'
+            '\t\t\t}\n'
             '\t\t\tbreak;\n'
             '\t\tcase 3:\n'
             '\t\t\tok = annibale_rpmh_regulator("ldom5", 1800u, power[i].value != 0, ANNIBALE_RPMH_MODE_NONE);\n'
@@ -920,8 +1558,9 @@ cam_wide_pmic_reset(bool high)
             '\t\t\tif (back) {\n'
             '\t\t\t\tok = cam_wide_pmic_reset(power[i].value != 0);\n'
             '\t\t\t} else {\n'
-            '\t\t\t\ttlmm_config_pin(GPIO_FRONT_RESET, 0, 0, 2, true, power[i].value != 0);\n'
-            '\t\t\t\tok = (reg_rd(tlmm_base, GPIO_FRONT_RESET * 0x1000u + 4u) & 2u) ==\n'
+            '\t\t\t\tuint32_t pin = uw ? GPIO_UW_RESET : GPIO_FRONT_RESET;\n'
+            '\t\t\t\ttlmm_config_pin(pin, 0, 0, 2, true, power[i].value != 0);\n'
+            '\t\t\t\tok = (reg_rd(tlmm_base, pin * 0x1000u + 4u) & 2u) ==\n'
             '\t\t\t\t    (power[i].value != 0 ? 2u : 0);\n'
             '\t\t\t}\n'
             '\t\t\tbreak;\n'
@@ -929,10 +1568,64 @@ cam_wide_pmic_reset(bool high)
         )
         cam_clk_src = resident.one(
             cam_clk_src,
+            '\tif (!back && up) {\n'
+            '\t\tcam_mux_front_se9_od();\n'
+            '\t\tcam_spmi_front_ldo_probe("front-seq-up");\n'
+            '\t}',
+            '\tif (!back && !uw && up) {\n'
+            '\t\tcam_mux_front_se9_od();\n'
+            '\t\tcam_spmi_front_ldo_probe("front-seq-up");\n'
+            '\t}',
+        )
+        cam_clk_src = resident.one(
+            cam_clk_src,
+            '\tif (cam_native_exposure_lines == 0 || cam_native_gain == 0 ||\n'
+            '\t    (!cam_native_is_ov20b_m4(cam_profile) && !cam_native_is_ovx8000_m24(cam_profile))) {\n'
+            '\t\treturn true;\n'
+            '\t}',
+            '\tif (cam_native_exposure_lines == 0 || cam_native_gain == 0 ||\n'
+            '\t    (!cam_native_is_ov20b_m4(cam_profile) && !cam_native_is_ovx8000_m24(cam_profile) &&\n'
+            '\t     !cam_native_is_ov08d10_m2(cam_profile))) {\n'
+            '\t\treturn true;\n'
+            '\t}',
+        )
+        cam_clk_src = resident.one(
+            cam_clk_src,
             '\t/* OV20B40 0x3500..0x3502 stores integration lines in Q4 fixed-point ([3:0] fractional). */\n'
             '\tuint32_t raw_exp = cam_native_is_ov20b_m4(cam_profile) ? (lines << 4u) : lines;\n'
             '\tbool back = cam_profile->sensor == 1u;',
             '\tbool back = cam_profile->sensor == 1u;\n'
+            '\tif (cam_profile->sensor == 3u) {\n'
+            '\t\t/* Ace 6 rear UW OV08D10 (ktmWideF / com.qti.sensor.ktmWide.so FillExposureSettings): */\n'
+            '\t\t/* page 1: 0x05..0x06 = (fll - 2501) << 1, 0x24 = gain >> 4, 0x02..0x04 = lines << 1, 0x01 = 0x01 */\n'
+            '\t\tuint32_t exp2 = lines << 1u;\n'
+            '\t\tuint32_t vblank2 = (fll > 2501u ? (fll - 2501u) : 40u) << 1u;\n'
+            '\t\tuint32_t ag8 = gain >> 4u;\n'
+            '\t\tif (ag8 < 0x10u) ag8 = 0x10u;\n'
+            '\t\tif (ag8 > 0xf8u) ag8 = 0xf8u;\n'
+            '\t\tconst struct { uint8_t reg; uint8_t val; } uw_ops[] = {\n'
+            '\t\t\t{ 0xfdu, 0x01u },\n'
+            '\t\t\t{ 0x05u, (uint8_t)((vblank2 >> 8) & 0xffu) },\n'
+            '\t\t\t{ 0x06u, (uint8_t)(vblank2 & 0xffu) },\n'
+            '\t\t\t{ 0x24u, (uint8_t)ag8 },\n'
+            '\t\t\t{ 0x02u, (uint8_t)((exp2 >> 16) & 0xffu) },\n'
+            '\t\t\t{ 0x03u, (uint8_t)((exp2 >> 8) & 0xffu) },\n'
+            '\t\t\t{ 0x04u, (uint8_t)(exp2 & 0xffu) },\n'
+            '\t\t\t{ 0x01u, 0x01u },\n'
+            '\t\t};\n'
+            '\t\tfor (size_t k = 0; k < sizeof(uw_ops) / sizeof(uw_ops[0]); k++) {\n'
+            '\t\t\tif (!od_i2c_write_bytes(GPIO_CCI0_M0_SDA, GPIO_CCI0_M0_SCL, uw_slave_addr,\n'
+            '\t\t\t    uw_ops[k].reg, uw_ops[k].val, 0u, 2u)) {\n'
+            '\t\t\t\tsay("sensor 3 exposure register %#x failed\\n", uw_ops[k].reg);\n'
+            '\t\t\t\treturn false;\n'
+            '\t\t\t}\n'
+            '\t\t\tcam_native_exp_writes++;\n'
+            '\t\t}\n'
+            '\t\tcam_native_applied_frame_lines = fll;\n'
+            '\t\tcam_native_applied_exposure_lines = lines;\n'
+            '\t\tcam_native_applied_gain = gain;\n'
+            '\t\treturn true;\n'
+            '\t}\n'
             '\t{\n'
             '\t\t/* Ace 6 Sony IMX471 (front) & IMX906 (back) SMIA exposure/gain registers */\n'
             '\t\tuint32_t unity = back ? OVX8000_M24_GAIN_UNITY : OV20B_M4_GAIN_UNITY;\n'
@@ -970,15 +1663,247 @@ cam_wide_pmic_reset(bool high)
             '\t}\n'
             '\tuint32_t raw_exp = lines;',
         )
+        cam_clk_src = resident.one(
+            cam_clk_src,
+            '\t\tbool ok = cam_profile->sensor == 1u ?\n'
+            '\t\t    wide_bus_write(wide_slave_addr, (uint8_t)(entries[i].address >> 8),\n'
+            '\t\t    (uint8_t)entries[i].address, (uint8_t)entries[i].value, 3u) :\n'
+            '\t\t    od_i2c_write_bytes(GPIO_SE9_I2C_SDA, GPIO_SE9_I2C_SCL, front_slave_addr,\n'
+            '\t\t    (uint8_t)(entries[i].address >> 8), (uint8_t)entries[i].address,\n'
+            '\t\t    (uint8_t)entries[i].value, 3u);',
+            '\t\tbool ok = cam_profile->sensor == 1u ?\n'
+            '\t\t    wide_bus_write(wide_slave_addr, (uint8_t)(entries[i].address >> 8),\n'
+            '\t\t    (uint8_t)entries[i].address, (uint8_t)entries[i].value, 3u) :\n'
+            '\t\t    (cam_profile->sensor == 3u ?\n'
+            '\t\t    od_i2c_write_bytes(GPIO_CCI0_M0_SDA, GPIO_CCI0_M0_SCL, uw_slave_addr,\n'
+            '\t\t    (uint8_t)entries[i].address, (uint8_t)entries[i].value, 0u, 2u) :\n'
+            '\t\t    od_i2c_write_bytes(GPIO_SE9_I2C_SDA, GPIO_SE9_I2C_SCL, front_slave_addr,\n'
+            '\t\t    (uint8_t)(entries[i].address >> 8), (uint8_t)entries[i].address,\n'
+            '\t\t    (uint8_t)entries[i].value, 3u));\n'
+            '\t\tif (cam_profile->sensor == 3u && entries[i].address == 0x20u && entries[i].value == 0x0eu) {\n'
+            '\t\t\t/* OV08D10 page-0 0x20=0x0e triggers SW reset and may drop the data ACK. */\n'
+            '\t\t\tdelay_for_interval(5, NSEC_PER_MSEC);\n'
+            '\t\t\tok = true;\n'
+            '\t\t}',
+        )
+        cam_clk_src = resident.one(
+            cam_clk_src,
+            '#define OVX8000_LENS_REST       512u',
+            '#define OVX8000_LENS_REST       400u /* Ace 6 ktmMain_actuator initialCode 0x0190 */',
+        )
+        cam_clk_src = resident.one(
+            cam_clk_src,
+            '#define OVX8000_LENS_STEP       32u\n'
+            '#define OVX8000_LENS_STEP_US    10800u  /* GT9764V AAC3: 9.8 ms with 0x06=0x40, 0x07=7, plus 1 ms settling margin. */',
+            '#define OVX8000_LENS_STEP       256u\n'
+            '#define OVX8000_LENS_STEP_US    2000u   /* Ace 6 ktmMain_actuator closed-loop fast step 2 ms */',
+        )
+        cam_clk_src = resident.one(
+            cam_clk_src,
+            '\t\tif (!wide_bus_write(OVX8000_LENS_SLAVE, 0x03u, (uint8_t)(next >> 8), (uint8_t)next, 3u)) {',
+            '\t\tuint16_t code16 = (uint16_t)((next & 0x3ffu) << 6u);\n'
+            '\t\tif (!wide_bus_write(OVX8000_LENS_SLAVE, 0x00u, (uint8_t)(code16 >> 8), (uint8_t)(code16 & 0xffu), 3u)) {',
+        )
+        cam_clk_src = resident.one(
+            cam_clk_src,
+            'static void\n'
+            'cam_native_lens_up(void)\n'
+            '{\n'
+            '\tstatic const uint8_t setup[][2] = { { 0x02u, 0x02u }, { 0x06u, 0x40u }, { 0x07u, 0x07u }, { 0x0bu, 0x03u } };\n'
+            '\n'
+            '\tif (!cam_native_is_ovx8000_m24(cam_profile)) {\n'
+            '\t\treturn;\n'
+            '\t}\n'
+            '\tuint32_t found_control = cam_native_lens_read(0x02u, 1u);\n'
+            '\tuint32_t found_position = cam_native_lens_read(0x03u, 2u);\n'
+            '\tcam_native_lens_ready = true;\n'
+            '\tfor (size_t i = 0; cam_native_lens_ready && i < sizeof(setup) / sizeof(setup[0]); i++) {\n'
+            '\t\tcam_native_lens_ready = wide_bus_write(OVX8000_LENS_SLAVE, setup[i][0], setup[i][1], 0, 2u);\n'
+            '\t}\n'
+            '\tif (!cam_native_lens_ready) {\n'
+            '\t\tsay("lens set-up failed\\n");\n'
+            '\t\treturn;\n'
+            '\t}\n'
+            '\tcam_native_applied_focus = found_position == UINT32_MAX ? OVX8000_LENS_REST : (found_position & 0x3ffu);\n'
+            '\tuint32_t control = cam_native_lens_read(0x02u, 1u);\n'
+            '\tuint32_t position = cam_native_lens_read(0x03u, 2u);\n'
+            '\tuint32_t mode = cam_native_lens_read(0x06u, 1u);\n'
+            '\tuint32_t timing = cam_native_lens_read(0x07u, 1u);\n'
+            '\tsay("lens: found control %#x position %#x; set up control %#x position %#x mode %#x timing %#x\\n",\n'
+            '\t    found_control, found_position, control, position, mode, timing);\n'
+            '\tcam_native_apply_focus(true);\n'
+            '}\n'
+            '\n'
+            'static void\n'
+            'cam_native_lens_down(void)\n'
+            '{\n'
+            '\tif (cam_native_lens_ready && cam_native_applied_focus != ANNIBALE_CAMERA_NO_FOCUS &&\n'
+            '\t    cam_native_lens_walk(cam_native_applied_focus, OVX8000_LENS_REST)) {\n'
+            '\t\tdelay_for_interval(OVX8000_LENS_STEP_US, NSEC_PER_USEC);\n'
+            '\t}\n'
+            '\tif (cam_native_lens_ready && wide_bus_write(OVX8000_LENS_SLAVE, 0x02u, 0x01u, 0, 2u)) {\n'
+            '\t\tdelay_for_interval(200, NSEC_PER_USEC);\n'
+            '\t}\n'
+            '\tcam_native_lens_ready = false;\n'
+            '\tcam_native_applied_focus = ANNIBALE_CAMERA_NO_FOCUS;\n'
+            '}',
+            'static void\n'
+            'cam_native_lens_up(void)\n'
+            '{\n'
+            '\tif (!cam_native_is_ovx8000_m24(cam_profile)) {\n'
+            '\t\treturn;\n'
+            '\t}\n'
+            '\t/* Ace 6 ktmMain_actuator (0x0c on CCI0 M1): reg 0x02=0x00 Active (wait 10 ms), reg 0x00=(pos<<6). */\n'
+            '\tuint32_t found_control = cam_native_lens_read(0x02u, 1u);\n'
+            '\tuint32_t found_position = cam_native_lens_read(0x00u, 2u);\n'
+            '\tcam_native_lens_ready = wide_bus_write(OVX8000_LENS_SLAVE, 0x02u, 0x00u, 0u, 2u);\n'
+            '\tif (!cam_native_lens_ready) {\n'
+            '\t\tsay("lens: ktmMain 0x0c active write failed (bus=%u)\\n", wide_bus_mode);\n'
+            '\t\treturn;\n'
+            '\t}\n'
+            '\tdelay_for_interval(10, NSEC_PER_MSEC);\n'
+            '\tcam_native_applied_focus = found_position == UINT32_MAX ? OVX8000_LENS_REST : ((found_position >> 6u) & 0x3ffu);\n'
+            '\tuint32_t control = cam_native_lens_read(0x02u, 1u);\n'
+            '\tuint32_t position = cam_native_lens_read(0x00u, 2u);\n'
+            '\tsay("lens: ktmMain 0x0c found ctrl=%#x pos=%#x; active ctrl=%#x pos=%#x (bus=%u)\\n",\n'
+            '\t    found_control, found_position, control, position, wide_bus_mode);\n'
+            '\tcam_native_apply_focus(true);\n'
+            '\textern void annibale_ois_set(bool on);\n'
+            '\tannibale_ois_set(true);\n'
+            '}\n'
+            '\n'
+            'static void\n'
+            'cam_native_lens_down(void)\n'
+            '{\n'
+            '\textern void annibale_ois_set(bool on);\n'
+            '\tannibale_ois_set(false);\n'
+            '\tif (cam_native_lens_ready && cam_native_applied_focus != ANNIBALE_CAMERA_NO_FOCUS &&\n'
+            '\t    cam_native_lens_walk(cam_native_applied_focus, OVX8000_LENS_REST)) {\n'
+            '\t\tdelay_for_interval(OVX8000_LENS_STEP_US, NSEC_PER_USEC);\n'
+            '\t}\n'
+            '\tif (cam_native_lens_ready && wide_bus_write(OVX8000_LENS_SLAVE, 0x02u, 0x40u, 0u, 2u)) {\n'
+            '\t\tdelay_for_interval(1, NSEC_PER_MSEC);\n'
+            '\t}\n'
+            '\tcam_native_lens_ready = false;\n'
+            '\tcam_native_applied_focus = ANNIBALE_CAMERA_NO_FOCUS;\n'
+            '}',
+        )
         (bsd_dir / 'annibale_camera_clock.inc').write_text(cam_clk_src)
+
+        cam_phy_src = (witness.SOURCE / 'bsd/dev/annibale/annibale_camera_phy.inc').read_text()
+        cam_phy_src = resident.one(
+            cam_phy_src,
+            'static vm_offset_t cam_phy3_base, cam_phy4_base;',
+            'static vm_offset_t cam_phy1_base, cam_phy3_base, cam_phy4_base;',
+        )
+        cam_phy_src = resident.one(
+            cam_phy_src,
+            '\tbool cphy = cam_profile->sensor == 1u;\n'
+            '\tvm_offset_t *mapping = cphy ? &cam_phy3_base : &cam_phy4_base;\n'
+            '\tif (*mapping == 0) {\n'
+            '\t\t*mapping = ml_io_map(cphy ? CSIPHY3_PHYS : CSIPHY4_PHYS,\n'
+            '\t\t    cphy ? CSIPHY3_SIZE : CSIPHY4_SIZE);\n'
+            '\t}',
+            '\tbool cphy = cam_profile->sensor == 1u;\n'
+            '\tbool uw = cam_profile->sensor == 3u;\n'
+            '\tvm_offset_t *mapping = cphy ? &cam_phy3_base : (uw ? &cam_phy1_base : &cam_phy4_base);\n'
+            '\tif (*mapping == 0) {\n'
+            '\t\t*mapping = ml_io_map(cphy ? CSIPHY3_PHYS : (uw ? CSIPHY1_PHYS : CSIPHY4_PHYS),\n'
+            '\t\t    cphy ? CSIPHY3_SIZE : (uw ? CSIPHY1_SIZE : CSIPHY4_SIZE));\n'
+            '\t}',
+        )
+        cam_phy_src = resident.one(
+            cam_phy_src,
+            '\tif (!annibale_rpmh_regulator(cphy ? "ldof1" : "ldoi3", 880u, true, ANNIBALE_RPMH_MODE_HPM)) {',
+            '\tif (!annibale_rpmh_regulator((cphy || uw) ? "ldof1" : "ldoi3", 880u, true, ANNIBALE_RPMH_MODE_HPM)) {',
+        )
+        cam_phy_src = resident.one(
+            cam_phy_src,
+            '\tbool cphy = cam_profile != NULL && cam_profile->sensor == 1u;\n'
+            '\tvm_offset_t base = cphy ? cam_phy3_base : cam_phy4_base;',
+            '\tbool cphy = cam_profile != NULL && cam_profile->sensor == 1u;\n'
+            '\tbool uw = cam_profile != NULL && cam_profile->sensor == 3u;\n'
+            '\tvm_offset_t base = cphy ? cam_phy3_base : (uw ? cam_phy1_base : cam_phy4_base);',
+        )
+        cam_phy_src = resident.one(
+            cam_phy_src,
+            '\t\tif (!annibale_rpmh_regulator(cphy ? "ldof1" : "ldoi3", 880u, false, ANNIBALE_RPMH_MODE_NONE)) {',
+            '\t\tif (!annibale_rpmh_regulator((cphy || uw) ? "ldof1" : "ldoi3", 880u, false, ANNIBALE_RPMH_MODE_NONE)) {',
+        )
+        cam_phy_src = resident.one(
+            cam_phy_src,
+            '\t/* Native START enables lanes after REFGEN, then programs common and lane tables. */\n'
+            '\treg_wr(base, 0x1014u, cphy ? 0x2au : 0xd5u);',
+            '\t/* Native START enables lanes after REFGEN, then programs common and lane tables. */\n'
+            '\tuint32_t lane_mask = cphy ? 0x2au : (uw ? 0x85u : 0xd5u);\n'
+            '\treg_wr(base, 0x1014u, lane_mask);',
+        )
+        cam_phy_src = resident.one(
+            cam_phy_src,
+            '\tcam_native_phy_configured = reg_rd(base, 0x1014u) == (cphy ? 0x2au : 0xd5u) &&',
+            '\tcam_native_phy_configured = reg_rd(base, 0x1014u) == lane_mask &&',
+        )
+        (bsd_dir / 'annibale_camera_phy.inc').write_text(cam_phy_src)
 
         cam_nat_src = (witness.SOURCE / 'bsd/dev/annibale/annibale_camera_native.inc').read_text()
         cam_nat_src = resident.one(
             cam_nat_src,
+            'static bool\n'
+            'cam_native_back_mode24(void)\n'
+            '{\n'
+            '\treturn cam_hw_mmio != 0 && wide_chip_id == WIDE_SENSOR_ID_EXPECTED &&\n'
+            '\t       cached_csid_ver == 0x30000004u && cached_ife_ver == 0x20050000u;\n'
+            '}',
+            'static bool\n'
+            'cam_native_back_mode24(void)\n'
+            '{\n'
+            '\treturn cam_hw_mmio != 0 && wide_chip_id == WIDE_SENSOR_ID_EXPECTED &&\n'
+            '\t       cached_csid_ver == 0x30000004u && cached_ife_ver == 0x20050000u;\n'
+            '}\n\n'
+            'static bool\n'
+            'cam_native_uw_mode2(void)\n'
+            '{\n'
+            '\treturn cam_hw_mmio != 0 && uw_chip_id == UW_SENSOR_ID_EXPECTED &&\n'
+            '\t       cached_csid_ver == 0x30000004u && cached_ife_ver == 0x20050000u;\n'
+            '}',
+        )
+        cam_nat_src = resident.one(
+            cam_nat_src,
+            '\tbool back = cam_profile->sensor == 1u;\n'
+            '\tif (back ? !cam_native_back_mode24() : !cam_native_front_mode4()) {\n'
+            '\t\treturn ENXIO;\n'
+            '\t}',
+            '\tbool back = cam_profile->sensor == 1u;\n'
+            '\tbool uw = cam_profile->sensor == 3u;\n'
+            '\tif (back ? !cam_native_back_mode24() : (uw ? !cam_native_uw_mode2() : !cam_native_front_mode4())) {\n'
+            '\t\treturn ENXIO;\n'
+            '\t}',
+        )
+        cam_nat_src = resident.one(
+            cam_nat_src,
+            '\tbool identified = back ?\n'
+            '\t    (wide_bus_mode == 1u ? cci0_m1_read16(wide_slave_addr, WIDE_SENSOR_ID_REG, &id) :\n'
+            '\t    (wide_bus_mode == 2u && od_i2c_read16_reg16(GPIO_CCI0_M1_SDA, GPIO_CCI0_M1_SCL,\n'
+            '\t    wide_slave_addr, WIDE_SENSOR_ID_REG, &id))) :\n'
+            '\t    od_i2c_read16_reg16(GPIO_SE9_I2C_SDA, GPIO_SE9_I2C_SCL,\n'
+            '\t    front_slave_addr, FRONT_SENSOR_ID_REG, &id);\n'
+            '\tif (!identified || id != (back ? WIDE_SENSOR_ID_EXPECTED : FRONT_SENSOR_ID_EXPECTED)) {',
+            '\tbool identified = back ?\n'
+            '\t    (wide_bus_mode == 1u ? cci0_m1_read16(wide_slave_addr, WIDE_SENSOR_ID_REG, &id) :\n'
+            '\t    (wide_bus_mode == 2u && od_i2c_read16_reg16(GPIO_CCI0_M1_SDA, GPIO_CCI0_M1_SCL,\n'
+            '\t    wide_slave_addr, WIDE_SENSOR_ID_REG, &id))) :\n'
+            '\t    (uw ? uw_probe_id(&id) :\n'
+            '\t    od_i2c_read16_reg16(GPIO_SE9_I2C_SDA, GPIO_SE9_I2C_SCL,\n'
+            '\t    front_slave_addr, FRONT_SENSOR_ID_REG, &id));\n'
+            '\tif (!identified || id != (back ? WIDE_SENSOR_ID_EXPECTED : (uw ? UW_SENSOR_ID_EXPECTED : FRONT_SENSOR_ID_EXPECTED))) {',
+        )
+        cam_nat_src = resident.one(
+            cam_nat_src,
             '\tuint32_t receive = (cam_profile->lane_count - 1u) | (cam_profile->lane_assign << 4) |\n'
             '\t    ((back ? 4u : 5u) << 20) | (back ? 1u << 24 : 0);',
+            '\tbool uw = cam_profile->sensor == 3u;\n'
             '\tuint32_t receive = (cam_profile->lane_count - 1u) | (cam_profile->lane_assign << 4) |\n'
-            '\t    ((back ? 6u : 5u) << 20) | (back ? 1u << 24 : 0); /* Ace 6: CSIPHY5 -> phy_sel=6 */',
+            '\t    ((back ? 6u : (uw ? 2u : 5u)) << 20) | (back ? 1u << 24 : 0); /* Ace 6: CSIPHY5=6, CSIPHY1=2, CSIPHY4=5 */',
         )
         cam_nat_src = resident.one(
             cam_nat_src,
@@ -1037,9 +1962,35 @@ cam_wide_pmic_reset(bool high)
             cam_nat_src,
             '\tcam_native_eeprom_load();\n'
             '\tcam_native_lens_up();',
-            '\t/* Ace 6 Stage 2: skip K90 GT24P128F EEPROM & GT9764V 0x0c lens probe so CCI0 stays online. */\n'
-            '\t(void)cam_native_eeprom_load;\n'
-            '\t(void)cam_native_lens_up;',
+            '\t/* Ace 6: load ktmMain_eeprom (0x50) for PDAF and enable ktmMain_actuator (0x0c) closed-loop AF. */\n'
+            '\tcam_native_eeprom_load();\n'
+            '\tcam_native_lens_up();',
+        )
+        cam_nat_src = resident.one(
+            cam_nat_src,
+            '\tcam_diag_capture_failure(cam_native_sof_ms, cam_native_overflow_ms,\n'
+            '\t    (uint32_t)((mach_absolute_time() - began) / 24000u));',
+            '\tcam_diag_capture_failure(cam_native_sof_ms, cam_native_overflow_ms,\n'
+            '\t    (uint32_t)((mach_absolute_time() - began) / 24000u));\n'
+            '\tif (cam_profile != NULL && cam_profile->sensor == 3u) {\n'
+            '\t\tuint16_t r2021 = 0, ra0a1 = 0;\n'
+            '\t\t(void)od_i2c_write_bytes(GPIO_CCI0_M0_SDA, GPIO_CCI0_M0_SCL, uw_slave_addr, 0xfdu, 0x00u, 0u, 2u);\n'
+            '\t\tbool ok20 = od_i2c_read16_reg8(GPIO_CCI0_M0_SDA, GPIO_CCI0_M0_SCL, uw_slave_addr, 0x20u, &r2021);\n'
+            '\t\tbool oka0 = od_i2c_read16_reg8(GPIO_CCI0_M0_SDA, GPIO_CCI0_M0_SCL, uw_slave_addr, 0xa0u, &ra0a1);\n'
+            '\t\tsay("uw_diag: mclk0=%#x phy1_t=%#x phy1_rx=%#x rx_cfg0=%#x\\n",\n'
+            '\t\t    mclkcc_base ? reg_rd(mclkcc_base, MCLKCC_MCLK0_CBCR) : 0u,\n'
+            '\t\t    camcc_base ? reg_rd(camcc_base, CAMCC_PHY1_TIMER_CBCR) : 0u,\n'
+            '\t\t    camcc_base ? reg_rd(camcc_base, CAMCC_PHY1_RX_CBCR) : 0u,\n'
+            '\t\t    csid_lite_base ? reg_rd(csid_lite_base, CAM980_RX_CFG0) : 0u);\n'
+            '\t\tsay("uw_diag: phy1 1000=%#x 1014=%#x 1058=%#x 105c=%#x 1060=%#x 1184=%#x ov08d10 20/21=%#x(%u) a0/a1=%#x(%u)\\n",\n'
+            '\t\t    cam_phy1_base ? reg_rd(cam_phy1_base, 0x1000u) : 0u,\n'
+            '\t\t    cam_phy1_base ? reg_rd(cam_phy1_base, 0x1014u) : 0u,\n'
+            '\t\t    cam_phy1_base ? reg_rd(cam_phy1_base, 0x1058u) : 0u,\n'
+            '\t\t    cam_phy1_base ? reg_rd(cam_phy1_base, 0x105cu) : 0u,\n'
+            '\t\t    cam_phy1_base ? reg_rd(cam_phy1_base, 0x1060u) : 0u,\n'
+            '\t\t    cam_phy1_base ? reg_rd(cam_phy1_base, 0x1184u) : 0u,\n'
+            '\t\t    r2021, ok20 ? 1u : 0u, ra0a1, oka0 ? 1u : 0u);\n'
+            '\t}',
         )
         (bsd_dir / 'annibale_camera_native.inc').write_text(cam_nat_src)
 
@@ -1054,6 +2005,365 @@ cam_wide_pmic_reset(bool high)
         e.require(lines.count(old_cam) == 1, 'legacy annibale_camera.o missing from kernel')
         lines[lines.index(old_cam)] = str(out / 'annibale_camera.o')
 
+        # Ace 6 SN28Z729 battery gauge (GPIO66/67): add t_BUF turnaround + NACK retry, fix log tag, and call annibale_modem_init()
+        bat_rel = Path('bsd/dev/annibale/annibale_battery.c')
+        bat_src = (witness.SOURCE / bat_rel).read_text()
+        (bsd_dir / 'annibale_battery_trace.inc').write_text(
+            (witness.SOURCE / 'bsd/dev/annibale/annibale_battery_trace.inc').read_text()
+        )
+        bat_src = resident.one(
+            bat_src,
+            'extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);',
+            'extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);\n'
+            'extern bool plq110_board_profile(void);\n'
+            '/* Ace 6 Qualcomm standard qcom_battmgr (24B pmic_glink owner 0x800a) state */\n'
+            'struct plq_bm_req {\n'
+            '\tuint32_t owner;\n'
+            '\tuint32_t type;\n'
+            '\tuint32_t opcode;\n'
+            '\tuint32_t batt_id;\n'
+            '\tuint32_t prop_id;\n'
+            '\tuint32_t value;\n'
+            '};\n'
+            'static struct {\n'
+            '\tbool     notify_sent;\n'
+            '\tuint32_t rx_logs;\n'
+            '\tint32_t  usb_online, vbus_uv, ibus_ua, icl_ua, usb_type, batt_status;\n'
+            '\tuint64_t usb_online_at, vbus_at, ibus_at, icl_at, usb_type_at, batt_status_at;\n'
+            '\tuint32_t applied_icl_ua, applied_fcc_ua, applied_hv_mv;\n'
+            '\tint32_t  temp_c100;\n'
+            '\tuint32_t cell_mv;\n'
+            '\tuint32_t set_icl_rc;\n'
+            '} plq_bm;\n'
+            '/* Ace 6 (PLQ110) stock DT oplus,comm / oplus,wired JEITA table (silicon_1 2S cell) */\n'
+            'static uint32_t\n'
+            'plq_jeita_fcc_ma(int32_t temp_c100, uint32_t cell_mv)\n'
+            '{\n'
+            '\tstatic const int16_t thr_c10[8] = { -100, 0, 50, 120, 160, 350, 450, 530 };\n'
+            '\tstatic const uint16_t fcc_hv[9] = { 0, 521, 1042, 1563, 2200, 2200, 2200, 1000, 0 };\n'
+            '\tstatic const uint16_t fv_mv[9]  = { 4530, 4530, 4530, 4530, 4530, 4530, 4510, 4130, 4130 };\n'
+            '\tint32_t t10 = temp_c100 / 10;\n'
+            '\tunsigned band = 0;\n'
+            '\twhile (band < 8u && t10 >= thr_c10[band]) {\n'
+            '\t\tband++;\n'
+            '\t}\n'
+            '\tif (cell_mv >= 4600u || (fv_mv[band] <= 4200u && cell_mv >= fv_mv[band])) {\n'
+            '\t\treturn 0u;\n'
+            '\t}\n'
+            '\treturn fcc_hv[band];\n'
+            '}\n',
+        )
+        bat_src = resident.one(
+            bat_src,
+            '\tprintf("battery: BQ27Z561 on GPIO52/53, address %#x; reading standard commands\\n", GAUGE_ADDRESS);\n\tpins = ml_io_map(0x0f134000UL, 0x2000);',
+            '\tprintf("battery: SN28Z729 on GPIO66/67, address %#x; reading standard commands\\n", GAUGE_ADDRESS);\n\tpins = ml_io_map(0x0f142000UL, 0x2000);',
+        )
+        bat_src = resident.one(
+            bat_src,
+            '\tbzero(pmic_glink_state.mca, sizeof(pmic_glink_state.mca));',
+            '\tbzero(pmic_glink_state.mca, sizeof(pmic_glink_state.mca));\n\tbzero(&plq_bm, sizeof(plq_bm));',
+        )
+        bat_src = resident.one(
+            bat_src,
+            '\tif (len >= sizeof(header)) {\n\t\tuint32_t type = header[1];',
+            '\tif (plq110_board_profile() && len >= 24 && header[1] == BATTMGR_TYPE_REQ) {\n'
+            '\t\tuint32_t op = header[2], prop = header[3], rc = header[5];\n'
+            '\t\tint32_t val = (int32_t)header[4];\n'
+            '\t\tif (plq_bm.rx_logs < 24u || op == 0x31u || op == 0x33u || rc != 0) {\n'
+            '\t\t\tif (plq_bm.rx_logs < 40u || rc != 0) {\n'
+            '\t\t\t\tplq_bm.rx_logs++;\n'
+            '\t\t\t\tprintf("battery: qcom_battmgr rx op=%#x prop=%u val=%d rc=%u\\n", op, prop, val, rc);\n'
+            '\t\t\t}\n'
+            '\t\t}\n'
+            '\t\tif (rc == 0) {\n'
+            '\t\t\tif (op == 0x32u /* BC_USB_STATUS_GET */) {\n'
+            '\t\t\t\tif (prop == 0u) { plq_bm.usb_online = val; plq_bm.usb_online_at = now; }\n'
+            '\t\t\t\telse if (prop == 1u) {\n'
+            '\t\t\t\t\tplq_bm.vbus_uv = val; plq_bm.vbus_at = now;\n'
+            '\t\t\t\t\tpmic_glink_state.mca[MCA_VBUS].value = val;\n'
+            '\t\t\t\t\tpmic_glink_state.mca[MCA_VBUS].result = 0;\n'
+            '\t\t\t\t\tpmic_glink_state.mca[MCA_VBUS].at = now;\n'
+            '\t\t\t\t}\n'
+            '\t\t\t\telse if (prop == 3u) { plq_bm.ibus_ua = val; plq_bm.ibus_at = now; }\n'
+            '\t\t\t\telse if (prop == 5u) { plq_bm.icl_ua = val; plq_bm.icl_at = now; }\n'
+            '\t\t\t\telse if (prop == 7u) { plq_bm.usb_type = val; plq_bm.usb_type_at = now; }\n'
+            '\t\t\t} else if (op == 0x30u /* BC_BATTERY_STATUS_GET */) {\n'
+            '\t\t\t\tif (prop == 0u) { plq_bm.batt_status = val; plq_bm.batt_status_at = now; }\n'
+            '\t\t\t} else if (op == 0x33u /* BC_USB_STATUS_SET */) {\n'
+            '\t\t\t\tplq_bm.set_icl_rc = rc;\n'
+            '\t\t\t}\n'
+            '\t\t} else if (op == 0x33u) {\n'
+            '\t\t\tplq_bm.set_icl_rc = rc;\n'
+            '\t\t}\n'
+            '\t\tlck_mtx_unlock(&pmic_glink_lock);\n'
+            '\t\treturn;\n'
+            '\t}\n'
+            '\tif (len >= sizeof(header)) {\n\t\tuint32_t type = header[1];',
+        )
+        bat_src = resident.one(
+            bat_src,
+            'static void\npmic_glink_poll_and_control(const struct charge_limits *limits)\n{\n\tstatic uint32_t poll_tick = 0;\n\tbool voltage = false, changed = false;\n\n\tlck_mtx_lock(&pmic_glink_lock);',
+            'static void\nplq_bm_send(int (*tx_fn)(const void *, uint32_t), uint32_t opcode, uint32_t prop_id, uint32_t value)\n{\n'
+            '\tstruct plq_bm_req req = { BATTMGR_OWNER, BATTMGR_TYPE_REQ, opcode, 0u, prop_id, value };\n'
+            '\tif (tx_fn(&req, sizeof(req)) != 0) {\n'
+            '\t\ttrace_refused++;\n'
+            '\t}\n'
+            '}\n\n'
+            'static void\npmic_glink_poll_and_control(const struct charge_limits *limits)\n{\n'
+            '\tstatic uint32_t poll_tick = 0;\n'
+            '\tbool voltage = false, changed = false;\n'
+            '\tif (plq110_board_profile()) {\n'
+            '\t\tint (*tx_fn)(const void *, uint32_t) = NULL;\n'
+            '\t\tbool need_notify = false, online = false;\n'
+            '\t\tint32_t utype = 0, vbus = 0;\n'
+            '\t\tuint32_t prev_icl = 0;\n'
+            '\t\tlck_mtx_lock(&pmic_glink_lock);\n'
+            '\t\ttx_fn = pmic_glink_state.tx_fn;\n'
+            '\t\tif (tx_fn != NULL) {\n'
+            '\t\t\tneed_notify = !plq_bm.notify_sent;\n'
+            '\t\t\tplq_bm.notify_sent = true;\n'
+            '\t\t\tonline = (plq_bm.usb_online_at != 0 && plq_bm.usb_online > 0) ||\n'
+            '\t\t\t    (plq_bm.vbus_at != 0 && plq_bm.vbus_uv > VBUS_PRESENT_UV);\n'
+            '\t\t\tutype = plq_bm.usb_type;\n'
+            '\t\t\tvbus = plq_bm.vbus_uv;\n'
+            '\t\t\tprev_icl = plq_bm.applied_icl_ua;\n'
+            '\t\t}\n'
+            '\t\tlck_mtx_unlock(&pmic_glink_lock);\n'
+            '\t\tif (tx_fn == NULL) {\n'
+            '\t\t\treturn;\n'
+            '\t\t}\n'
+            '\t\tpoll_tick++;\n'
+            '\t\tif (need_notify) {\n'
+            '\t\t\tuint32_t nmsg[7] = { BATTMGR_OWNER, BATTMGR_TYPE_NOTIFY, 0x04u, 0u, 0u, 0u, 0u };\n'
+            '\t\t\t(void)tx_fn(nmsg, sizeof(nmsg));\n'
+            '\t\t}\n'
+            '\t\t/* Safe Ace 6 DT JEITA + standard USB/PD/QC control via BC_USB_STATUS_SET (0x33) & BC_BATTERY_STATUS_SET (0x31) */\n'
+            '\t\tif (limits != NULL && online) {\n'
+            '\t\t\tuint32_t jeita_fcc = plq_jeita_fcc_ma(plq_bm.temp_c100, plq_bm.cell_mv);\n'
+            '\t\t\tbool allow_chg = (jeita_fcc > 0u);\n'
+            '\t\t\tuint32_t target_ua = !allow_chg ? 100000u : (utype == 0 ? 1000000u : 2000000u);\n'
+            '\t\t\tuint32_t fcc_ma = !allow_chg ? 0u : (utype == 0 && jeita_fcc > 1000u ? 1000u : jeita_fcc);\n'
+            '\t\t\tuint32_t target_fcc_ua = fcc_ma * 1000u;\n'
+            '\t\t\tuint32_t chg_en = allow_chg ? 1u : 0u;\n'
+            '\t\t\tbool is_pd = (utype == 10 || utype == 11);\n'
+            '\t\t\tbool is_qc = (utype >= 5 && utype <= 7);\n'
+            '\t\t\tuint32_t target_hv_mv = (allow_chg && jeita_fcc >= 2200u && (is_pd || is_qc)) ? 9000u : 5000u;\n'
+            '\t\t\tif (target_ua != prev_icl || target_fcc_ua != plq_bm.applied_fcc_ua ||\n'
+            '\t\t\t    target_hv_mv != plq_bm.applied_hv_mv || (poll_tick % 4u) == 1u) {\n'
+            '\t\t\t\tif (is_pd && (target_hv_mv != plq_bm.applied_hv_mv || (poll_tick % 4u) == 1u)) {\n'
+            '\t\t\t\t\tplq_bm_send(tx_fn, 0x31u, 25u, target_hv_mv); /* BATT_PD_CONFIG (5000/9000 mV) */\n'
+            '\t\t\t\t} else if (is_qc && (target_hv_mv != plq_bm.applied_hv_mv || (poll_tick % 4u) == 1u)) {\n'
+            '\t\t\t\t\tplq_bm_send(tx_fn, 0x31u, 26u, target_hv_mv); /* BATT_QC_CONFIG (5000/9000 mV) */\n'
+            '\t\t\t\t}\n'
+            '\t\t\t\tplq_bm_send(tx_fn, 0x33u, 5u, target_ua);      /* USB_INPUT_CURR_LIMIT (uA) */\n'
+            '\t\t\t\tplq_bm_send(tx_fn, 0x31u, 10u, target_fcc_ua); /* BATT_CHG_CTRL_LIM / FCC (uA) */\n'
+            '\t\t\t\tplq_bm_send(tx_fn, 0x31u, 24u, chg_en);        /* BATT_CHG_EN (1=enable, 0=suspend) */\n'
+            '\t\t\t\tif (target_ua != prev_icl || target_fcc_ua != plq_bm.applied_fcc_ua || target_hv_mv != plq_bm.applied_hv_mv) {\n'
+            '\t\t\t\t\tlck_mtx_lock(&pmic_glink_lock);\n'
+            '\t\t\t\t\tplq_bm.applied_icl_ua = target_ua;\n'
+            '\t\t\t\t\tplq_bm.applied_fcc_ua = target_fcc_ua;\n'
+            '\t\t\t\t\tplq_bm.applied_hv_mv = target_hv_mv;\n'
+            '\t\t\t\t\tlck_mtx_unlock(&pmic_glink_lock);\n'
+            '\t\t\t\t\tprintf("battery: qcom_battmgr set ICL=%u mA FCC=%u mA HV=%u mV EN=%u (type=%d vbus=%d mV T=%d.%02dC)\\n",\n'
+            '\t\t\t\t\t    target_ua / 1000u, target_fcc_ua / 1000u, target_hv_mv, chg_en, utype, vbus / 1000,\n'
+            '\t\t\t\t\t    plq_bm.temp_c100 / 100, (plq_bm.temp_c100 < 0 ? -plq_bm.temp_c100 : plq_bm.temp_c100) % 100);\n'
+            '\t\t\t\t}\n'
+            '\t\t\t}\n'
+            '\t\t} else if (!online && (prev_icl != 0 || plq_bm.applied_hv_mv != 0)) {\n'
+            '\t\t\tlck_mtx_lock(&pmic_glink_lock);\n'
+            '\t\t\tplq_bm.applied_icl_ua = 0;\n'
+            '\t\t\tplq_bm.applied_fcc_ua = 0;\n'
+            '\t\t\tplq_bm.applied_hv_mv = 0;\n'
+            '\t\t\tlck_mtx_unlock(&pmic_glink_lock);\n'
+            '\t\t}\n'
+            '\t\t/* Poll standard USB & battery status (VBUS last so mca_since(MCA_VBUS) sees it fresh) */\n'
+            '\t\tplq_bm_send(tx_fn, 0x30u, 0u, 0u); /* BATT_STATUS */\n'
+            '\t\tplq_bm_send(tx_fn, 0x32u, 7u, 0u); /* USB_ADAP_TYPE */\n'
+            '\t\tplq_bm_send(tx_fn, 0x32u, 5u, 0u); /* USB_INPUT_CURR_LIMIT */\n'
+            '\t\tplq_bm_send(tx_fn, 0x32u, 3u, 0u); /* USB_CURR_NOW */\n'
+            '\t\tplq_bm_send(tx_fn, 0x32u, 0u, 0u); /* USB_ONLINE */\n'
+            '\t\tplq_bm_send(tx_fn, 0x32u, 1u, 0u); /* USB_VOLT_NOW */\n'
+            '\t\treturn;\n'
+            '\t}\n\n\tlck_mtx_lock(&pmic_glink_lock);',
+        )
+        bat_src = resident.one(
+            bat_src,
+            '\tDTEntry entry;\n'
+            '\tconst void *property;\n'
+            '\tunsigned size;\n'
+            '\tif (pe_arm_get_soc_base_phys() != 0x400000 ||\n'
+            '\t    SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||\n'
+            '\t    SecureDTGetProperty(entry, "reg", &property, &size) != kSuccess || size != 4 * sizeof(uint64_t)) { return; }\n'
+            '\tconst uint64_t *reg = property;\n'
+            '\tif (reg[0] != 0x15c00000 || reg[2] != 0x15c80000 || reg[3] != 0x200000) { return; }\n'
+            '\tannibale_ipa_init();\n'
+            '\tannibale_modem_init();',
+            '\tif (!plq110_board_profile()) { return; }\n'
+            '\tannibale_ipa_init();\n'
+            '\tannibale_modem_init();',
+        )
+        bat_src = resident.one(
+            bat_src,
+            'static bool\n'
+            'gauge_word(uint8_t reg, uint16_t *value)\n'
+            '{\n'
+            '\tif (!read_word(reg, value)) {\n'
+            '\t\treturn false;\n'
+            '\t}\n'
+            '\tif (*value != 0xffff) {\n'
+            '\t\treturn true;\n'
+            '\t}\n'
+            '\tgauge_ffff++;\n'
+            '\treturn read_word(reg, value);\n'
+            '}',
+            'static bool\n'
+            'gauge_word(uint8_t reg, uint16_t *value)\n'
+            '{\n'
+            '\t/* Ace 6 SN28Z729 requires ~100 us bus-free turnaround between commands; retry transient NACK/0xffff. */\n'
+            '\tfor (unsigned attempt = 0; attempt < 3u; attempt++) {\n'
+            '\t\tif (attempt > 0u) {\n'
+            '\t\t\tdelay_for_interval(200, NSEC_PER_USEC);\n'
+            '\t\t}\n'
+            '\t\tif (!read_word(reg, value)) {\n'
+            '\t\t\tcontinue;\n'
+            '\t\t}\n'
+            '\t\tdelay_for_interval(100, NSEC_PER_USEC);\n'
+            '\t\tif (*value == 0xffffu && attempt < 2u) {\n'
+            '\t\t\tgauge_ffff++;\n'
+            '\t\t\tcontinue;\n'
+            '\t\t}\n'
+            '\t\treturn true;\n'
+            '\t}\n'
+            '\treturn false;\n'
+            '}',
+        )
+        bat_src = resident.one(
+            bat_src,
+            '\tif (values[0] > 100 || values[1] < 2500 || values[1] > 5000 ||',
+            '\tif (values[0] > 100 || values[1] < 2500 || values[1] > 9600 ||',
+        )
+        bat_src = resident.one(
+            bat_src,
+            '\tstate.voltage_uv = values[1] * 1000;',
+            '\tuint32_t cell_mv = values[1] > 5000 ? (values[1] / 2) : values[1];\n\tstate.voltage_uv = cell_mv * 1000;',
+        )
+        bat_src = resident.one(
+            bat_src,
+            '\tcharge_limits_for(state.temperature_hundredths, (int32_t)values[1], type, pdo_ma, &latch, &limits);',
+            '\tcharge_limits_for(state.temperature_hundredths, (int32_t)cell_mv, type, pdo_ma, &latch, &limits);\n'
+            '\tplq_bm.temp_c100 = state.temperature_hundredths;\n'
+            '\tplq_bm.cell_mv = cell_mv;',
+        )
+        bat_src = resident.one(
+            bat_src,
+            '\tif (!chgr_now && !mca_recent(MCA_CHG_STATUS, &chgr)) {\n\t\tchgr = -1;\n\t}',
+            '\tif (!chgr_now && !mca_recent(MCA_CHG_STATUS, &chgr)) {\n'
+            '\t\tchgr = -1;\n'
+            '\t}\n'
+            '\tif (plq110_board_profile()) {\n'
+            '\t\tstatic uint32_t bm_log_cnt = 0;\n'
+            '\t\tint32_t bm_on = 0, bm_v = 0, bm_i = 0, bm_icl = 0, bm_tp = 0, bm_bst = 0;\n'
+            '\t\tbool bm_has_v = false, bm_has_on = false;\n'
+            '\t\tlck_mtx_lock(&pmic_glink_lock);\n'
+            '\t\tbm_has_on = (plq_bm.usb_online_at != 0);\n'
+            '\t\tbm_has_v = (plq_bm.vbus_at != 0);\n'
+            '\t\tbm_on = plq_bm.usb_online; bm_v = plq_bm.vbus_uv; bm_i = plq_bm.ibus_ua;\n'
+            '\t\tbm_icl = plq_bm.icl_ua; bm_tp = plq_bm.usb_type; bm_bst = plq_bm.batt_status;\n'
+            '\t\tlck_mtx_unlock(&pmic_glink_lock);\n'
+            '\t\tif (bm_has_v && bm_v > VBUS_PRESENT_UV) {\n'
+            '\t\t\tvbus_now = vbus_known = true;\n'
+            '\t\t\tvbus_uv = bm_v;\n'
+            '\t\t}\n'
+            '\t\tif (chgr_mod.found) {\n'
+            '\t\t\tuint8_t st1 = 0;\n'
+            '\t\t\tif (spmi_read_reg(&chgr_mod, CHGR_STATUS_1, &st1)) {\n'
+            '\t\t\t\tchgr = (int32_t)(st1 & CHGR_STATE_MASK);\n'
+            '\t\t\t\tchgr_now = true;\n'
+            '\t\t\t\tif (!bm_has_v && ((st1 & 0x80u) != 0 || (chgr >= CHGR_TRICKLE && chgr <= CHGR_TAPER))) {\n'
+            '\t\t\t\t\tvbus_now = vbus_known = true;\n'
+            '\t\t\t\t\tvbus_uv = 5000000;\n'
+            '\t\t\t\t}\n'
+            '\t\t\t}\n'
+            '\t\t}\n'
+            '\t\tif ((bm_has_on || bm_has_v) && (bm_log_cnt < 10u || (bm_log_cnt % 6u) == 0u)) {\n'
+            '\t\t\tprintf("battery: qcom_battmgr online=%d type=%d vbus=%d mV ibus=%d mA icl=%d mA bst=%d chgr=%d\\n",\n'
+            '\t\t\t    bm_on, bm_tp, bm_v / 1000, bm_i / 1000, bm_icl / 1000, bm_bst, chgr);\n'
+            '\t\t}\n'
+            '\t\tbm_log_cnt++;\n'
+            '\t}',
+        )
+        bat_src = bat_src.replace('battery: BQ27Z561 ', 'battery: SN28Z729 ')
+        (bsd_dir / 'annibale_battery.c').write_text(bat_src)
+        bat_orig, bat_cwd, bat_args = launchd._recipe(db, cc, bat_rel, witness.DB.parent / 'bsd/DEVELOPMENT')
+        bat_cmd = list(bat_args)
+        bat_cmd[bat_cmd.index(bat_orig)] = str(bsd_dir / 'annibale_battery.c')
+        bat_cmd[bat_cmd.index('-o') + 1] = str(out / 'annibale_battery.o')
+        bat_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / bat_rel).parent),
+                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+        entry.ck.run_logged(bat_cmd, bat_cwd, env, out / 'annibale_battery.o.log')
+        old_bat = str(PLQ / 'annibale_battery.o')
+        e.require(lines.count(old_bat) == 1, 'legacy annibale_battery.o missing from kernel')
+        lines[lines.index(old_bat)] = str(out / 'annibale_battery.o')
+
+        # Ace 6 SM8750 modem: allow annibale_modem_init() on plq110_board_profile() and expose Oplus LUN 5 NVBK partitions to rmtfs
+        mod_svc_rel = Path('bsd/dev/annibale/annibale_modem_svc.inc')
+        mod_svc_src = (witness.SOURCE / mod_svc_rel).read_text()
+        mod_svc_src = resident.one(
+            mod_svc_src,
+            '#define RMTFS_PART_COUNT                4u',
+            '#define RMTFS_PART_COUNT                6u',
+        )
+        mod_svc_src = resident.one(
+            mod_svc_src,
+            '\t{ "/boot/modem_fsc", "modem_fsc", "fsc",      0x00100000u, NULL, false },\n};',
+            '\t{ "/boot/modem_fsc",   "modem_fsc",    "fsc",            0x00100000u, NULL, false },\n'
+            '\t{ "/oem/nvbk/static",  "nvbk_static",  "oplusstanvbk_a", 0x01400000u, NULL, false },\n'
+            '\t{ "/oem/nvbk/dynamic", "nvbk_dynamic", "oplusdycnvbk",   0x01400000u, NULL, false },\n'
+            '};',
+        )
+        (bsd_dir / 'annibale_modem_svc.inc').write_text(mod_svc_src)
+
+        mod_rel = Path('bsd/dev/annibale/annibale_modem.c')
+        mod_src = (witness.SOURCE / mod_rel).read_text()
+        mod_src = resident.one(
+            mod_src,
+            '\tif (!annibale_platform_is_annibale() || modem_inited) {',
+            '\textern bool plq110_board_profile(void);\n'
+            '\tif ((!annibale_platform_is_annibale() && !plq110_board_profile()) || modem_inited) {',
+        )
+        (bsd_dir / 'annibale_modem.c').write_text(mod_src)
+        mod_orig, mod_cwd, mod_args = launchd._recipe(db, cc, mod_rel, witness.DB.parent / 'bsd/DEVELOPMENT')
+        mod_cmd = list(mod_args)
+        mod_cmd[mod_cmd.index(mod_orig)] = str(bsd_dir / 'annibale_modem.c')
+        mod_cmd[mod_cmd.index('-o') + 1] = str(out / 'annibale_modem.o')
+        mod_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / mod_rel).parent),
+                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+        entry.ck.run_logged(mod_cmd, mod_cwd, env, out / 'annibale_modem.o.log')
+        old_mod = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_modem.o')
+        e.require(lines.count(old_mod) == 1, 'legacy annibale_modem.o missing from kernel')
+        lines[lines.index(old_mod)] = str(out / 'annibale_modem.o')
+
+        # Ace 6 SM8750 IPA: allow annibale_ipa_init() on plq110_board_profile() (hardware & memory regions identical to K90)
+        ipa_rel = Path('bsd/dev/annibale/annibale_ipa.c')
+        ipa_src = (witness.SOURCE / ipa_rel).read_text()
+        ipa_src = resident.one(
+            ipa_src,
+            '\tif (!annibale_platform_is_annibale() || ipa_inited) {',
+            '\textern bool plq110_board_profile(void);\n'
+            '\tif ((!annibale_platform_is_annibale() && !plq110_board_profile()) || ipa_inited) {',
+        )
+        (bsd_dir / 'annibale_ipa.c').write_text(ipa_src)
+        ipa_orig, ipa_cwd, ipa_args = launchd._recipe(db, cc, ipa_rel, witness.DB.parent / 'bsd/DEVELOPMENT')
+        ipa_cmd = list(ipa_args)
+        ipa_cmd[ipa_cmd.index(ipa_orig)] = str(bsd_dir / 'annibale_ipa.c')
+        ipa_cmd[ipa_cmd.index('-o') + 1] = str(out / 'annibale_ipa.o')
+        ipa_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / ipa_rel).parent),
+                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+        entry.ck.run_logged(ipa_cmd, ipa_cwd, env, out / 'annibale_ipa.o.log')
+        old_ipa = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_ipa.o')
+        e.require(lines.count(old_ipa) == 1, 'legacy annibale_ipa.o missing from kernel')
+        lines[lines.index(old_ipa)] = str(out / 'annibale_ipa.o')
+
         # Ace 6 SSC ALS: subscribe to front wise_rgb + rear ambient_light_rear (6 SUIDs + retry)
         sns_rel = Path('bsd/dev/annibale/annibale_sensors.c')
         (bsd_dir / 'annibale_sensors.c').write_text((witness.SOURCE / sns_rel).read_text())
@@ -1067,7 +2377,9 @@ cam_wide_pmic_reset(bool high)
             'static bool ssc_need_suid_lookup, ssc_als_sub_pending, ssc_prox_sub_pending, ssc_accel_sub_pending;\n'
             'static bool ssc_wise_sub_pending;\n'
             'static uint16_t ssc_txn_id;\n'
-            'static struct ssc_suid ssc_als_suid, ssc_prox_suid, ssc_accel_suid, ssc_wise_suid;\n'
+            'static struct ssc_suid ssc_als_suid, ssc_prox_suid, ssc_accel_suid, ssc_wise_suid, ssc_ois_suid;\n'
+            'static struct annibale_qrtr_port *ssc_ois_port;\n'
+            'static uint32_t ssc_ois_resp_logs, ssc_ois_ind_logs;\n'
             'static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_rx_diag_logs;\n'
             'static uint32_t ssc_wise_logs, ssc_rear_lux, ssc_front_lux, ssc_retry_ticks;',
         )
@@ -1084,6 +2396,8 @@ cam_wide_pmic_reset(bool high)
             '\t} else if (strcmp(dtype, "wise_rgb") == 0 && !ssc_wise_suid.valid) {\n'
             '\t\tssc_wise_suid = first;\n'
             '\t\tssc_wise_sub_pending = true;\n'
+            '\t} else if (strcmp(dtype, "ois_system") == 0 && !ssc_ois_suid.valid) {\n'
+            '\t\tssc_ois_suid = first;\n'
             '\t} else if (strcmp(dtype, "proximity") == 0 && !ssc_prox_suid.valid) {',
         )
         sns_ssc_src = resident.one(
@@ -1190,7 +2504,7 @@ cam_wide_pmic_reset(bool high)
             sns_ssc_src,
             '\t\tssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel_suid.valid = false;\n'
             '\t\tssc_als_sub_pending = ssc_prox_sub_pending = ssc_accel_sub_pending = false;',
-            '\t\tssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel_suid.valid = ssc_wise_suid.valid = false;\n'
+            '\t\tssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel_suid.valid = ssc_wise_suid.valid = ssc_ois_suid.valid = false;\n'
             '\t\tssc_als_sub_pending = ssc_prox_sub_pending = ssc_accel_sub_pending = ssc_wise_sub_pending = false;',
         )
         sns_ssc_src = resident.one(
@@ -1218,7 +2532,7 @@ cam_wide_pmic_reset(bool high)
             '\tdo_wise = ssc_srv_up && ssc_wise_sub_pending && ssc_wise_suid.valid;\n'
             '\tssc_wise_sub_pending = false;\n'
             '\twise_suid = ssc_wise_suid;\n'
-            '\tif (ssc_srv_up && !do_lookup && !ssc_als_suid.valid && ++ssc_retry_ticks >= 20u && ssc_retry_ticks <= 200u && (ssc_retry_ticks % 20u) == 0u) {\n'
+            '\tif (ssc_srv_up && !do_lookup && (!ssc_als_suid.valid || !ssc_ois_suid.valid) && ++ssc_retry_ticks >= 20u && ssc_retry_ticks <= 600u && (ssc_retry_ticks % 30u) == 0u) {\n'
             '\t\tdo_lookup = true;\n'
             '\t}\n'
             '\tlck_mtx_unlock(&sensors_lck);\n\n'
@@ -1229,6 +2543,8 @@ cam_wide_pmic_reset(bool high)
             '\t\tssc_send_suid_lookup("proximity");\n'
             '\t\tssc_send_suid_lookup("registry");\n'
             '\t\tssc_send_suid_lookup("accel");\n'
+            '\t\tssc_send_suid_lookup("ois_system");\n'
+            '\t\tssc_send_suid_lookup("ois_system_gyro");\n'
             '\t}',
         )
         sns_ssc_src = resident.one(
@@ -1246,6 +2562,131 @@ cam_wide_pmic_reset(bool high)
             '\t\tsay("sensors-ssc: subscribed wise_rgb (on-change) err=%d\\n", err);\n'
             '\t}',
         )
+        sns_ois_helper = '''
+static void
+ssc_ois_qrtr_rx(void *context __unused, uint32_t node __unused, uint32_t port __unused,
+    const void *data, size_t length)
+{
+\tconst uint8_t *p = (const uint8_t *)data;
+\tif (length < QMI_HDR_LEN) {
+\t\treturn;
+\t}
+\tuint8_t type = p[0];
+\tuint16_t txn = 0, msg_id = 0, body_len = 0;
+\tmemcpy(&txn, p + 1, 2u);
+\tmemcpy(&msg_id, p + 3, 2u);
+\tmemcpy(&body_len, p + 5, 2u);
+\tif ((size_t)QMI_HDR_LEN + body_len > length) {
+\t\treturn;
+\t}
+\tsize_t at = QMI_HDR_LEN, end = QMI_HDR_LEN + body_len;
+\tif (type == QMI_HDR_TYPE_RESP && msg_id == QMI_SNS_CLIENT_RESP) {
+\t\tuint16_t qres = 0, qerr = 0;
+\t\tuint32_t sns_err = 0;
+\t\twhile (at + 3u <= end) {
+\t\t\tuint8_t t = p[at];
+\t\t\tuint16_t l = 0;
+\t\t\tmemcpy(&l, p + at + 1, 2u);
+\t\t\tat += 3u;
+\t\t\tif (at + l > end) break;
+\t\t\tif (t == 0x02u && l >= 4u) {
+\t\t\t\tmemcpy(&qres, p + at, 2u);
+\t\t\t\tmemcpy(&qerr, p + at + 2, 2u);
+\t\t\t} else if (t == 0x11u && l >= 4u) {
+\t\t\t\tmemcpy(&sns_err, p + at, 4u);
+\t\t\t}
+\t\t\tat += l;
+\t\t}
+\t\tif (ssc_ois_resp_logs < 16u) {
+\t\t\tssc_ois_resp_logs++;
+\t\t\tsay("sensors-ssc: ois_system QMI resp txn=%u res=%u err=%u sns_err=%u\\n", txn, qres, qerr, sns_err);
+\t\t}
+\t} else if (type == QMI_HDR_TYPE_IND && ssc_ois_ind_logs < 8u) {
+\t\tssc_ois_ind_logs++;
+\t\tsay("sensors-ssc: ois_system QMI ind #%u msg=0x%04x len=%u\\n", ssc_ois_ind_logs, msg_id, body_len);
+\t}
+}
+
+void annibale_ois_set(bool on);
+
+void
+annibale_ois_set(bool on)
+{
+\tif (!on) {
+\t\tstruct annibale_qrtr_port *p = ssc_ois_port;
+\t\tssc_ois_port = NULL;
+\t\tif (p != NULL) {
+\t\t\tannibale_qrtr.close(p);
+\t\t\tsay("sensors-ssc: ois_system stopped\\n");
+\t\t}
+\t\treturn;
+\t}
+\tlck_mtx_lock(&sensors_lck);
+\tbool up = ssc_srv_up;
+\tuint32_t node = ssc_srv_node, port = ssc_srv_port;
+\tstruct ssc_suid ois_suid = ssc_ois_suid;
+\tlck_mtx_unlock(&sensors_lck);
+\tif (!up || !ois_suid.valid) {
+\t\tsay("sensors-ssc: ois_system not ready (srv=%d suid=%d)\\n", up ? 1 : 0, ois_suid.valid ? 1 : 0);
+\t\treturn;
+\t}
+\tif (ssc_ois_port == NULL) {
+\t\tssc_ois_port = annibale_qrtr.open(ssc_ois_qrtr_rx, NULL, NULL);
+\t\tif (ssc_ois_port == NULL) {
+\t\t\tsay("sensors-ssc: ois_system qrtr open failed\\n");
+\t\t\treturn;
+\t\t}
+\t}
+\t/* SNS_OIS_SYSTEM_MSGID_START (512): 34 required varint fields (tags 1..34). */
+\tuint8_t inner[160];
+\tstruct pb_writer iw = { inner, sizeof(inner), 0, false };
+\tstatic const uint32_t vals[34] = {
+\t\t2u,     /* 1: mode (2 = OIS_WORK_MODE from self_ois.ocfg) */
+\t\t0u,     /* 2 */
+\t\t0u,     /* 3: delay_x */
+\t\t0u,     /* 4: delay_y */
+\t\t10000u, /* 5: gain_x (1.0x) */
+\t\t10000u, /* 6: gain_y (1.0x) */
+\t\t0u, 0u, 0u, 0u, 0u, /* 7..11: offset_x/y/z, focus_distance, object_distance */
+\t\t1000u,  /* 12: work_frequency (Hz) */
+\t\t200u,   /* 13: report_frequency (Hz) */
+\t\t0u,     /* 14: ois_algo_vendor */
+\t\t0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, /* 15..24 */
+\t\t0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u  /* 25..34 */
+\t};
+\tfor (uint32_t tag = 1u; tag <= 34u; tag++) {
+\t\tpb_put_tag(&iw, tag, 0u);
+\t\tpb_put_varint(&iw, vals[tag - 1u]);
+\t}
+\tuint8_t suid_buf[24], susp_buf[8], std_buf[192], pb[256], qmi[320];
+\tstruct pb_writer sw = { suid_buf, sizeof(suid_buf), 0, false };
+\tpb_put_fixed64(&sw, 1u, ois_suid.low);
+\tpb_put_fixed64(&sw, 2u, ois_suid.high);
+\tstruct pb_writer cw = { susp_buf, sizeof(susp_buf), 0, false };
+\tpb_put_tag(&cw, 1u, 0u); pb_put_varint(&cw, SNS_STD_CLIENT_PROCESSOR_APSS);
+\tpb_put_tag(&cw, 2u, 0u); pb_put_varint(&cw, SNS_CLIENT_DELIVERY_WAKEUP);
+\tstruct pb_writer rw = { std_buf, sizeof(std_buf), 0, false };
+\tpb_put_len_delim(&rw, 2u, inner, iw.pos);
+\tstruct pb_writer mw = { pb, sizeof(pb), 0, false };
+\tpb_put_len_delim(&mw, 1u, suid_buf, sw.pos);
+\tpb_put_fixed32(&mw, 2u, 512u); /* SNS_OIS_SYSTEM_MSGID_START */
+\tpb_put_len_delim(&mw, 3u, susp_buf, cw.pos);
+\tpb_put_len_delim(&mw, 4u, std_buf, rw.pos);
+\tif (iw.overflow || sw.overflow || cw.overflow || rw.overflow || mw.overflow) {
+\t\tsay("sensors-ssc: ois_system pb encode overflow\\n");
+\t\treturn;
+\t}
+\tuint16_t txn = ++ssc_txn_id;
+\tsize_t qmi_len = ssc_encode_qmi_req(qmi, sizeof(qmi), txn, pb, mw.pos);
+\tif (qmi_len == 0) {
+\t\tsay("sensors-ssc: ois_system qmi encode failed\\n");
+\t\treturn;
+\t}
+\tint err = annibale_qrtr.send(ssc_ois_port, node, port, qmi, qmi_len);
+\tsay("sensors-ssc: ois_system START sent (pb=%zu err=%d)\\n", mw.pos, err);
+}
+'''
+        sns_ssc_src = sns_ssc_src + sns_ois_helper
         (bsd_dir / 'annibale_sensors_ssc.inc').write_text(sns_ssc_src)
         sns_orig, sns_cwd, sns_args = launchd._recipe(db, cc, sns_rel, witness.DB.parent / 'bsd/DEVELOPMENT')
         sns_cmd = list(sns_args)
@@ -1620,7 +3061,7 @@ ace6_cam_v57_patch_dict(IORegistryEntry *entry, OSDictionary *dict)
             cmd[cmd.index(orig)] = str(src / 'GenericARMPE.cpp')
             cmd[cmd.index('-o') + 1] = str(out / 'GenericARMPE.cpo')
             cmd += ['-iquote', str(src), '-iquote', str((witness.SOURCE / SOURCE).parent), '-DPLQ_STEP2_LIVE_USB=1', '-DPLQ_STEP2_MD0_PA=0x908000000ULL',
-                    f'-DPLQ_STEP2_MD1_PA=0x{md1:x}ULL', '-DPLQ_STEP2_MD1_SIZE=0xf00000ULL',
+                    f'-DPLQ_STEP2_MD1_PA=0x{md1:x}ULL', '-DPLQ_STEP2_MD1_SIZE=0x1200000ULL',
                     '-DPLQ_STEP2_TOP_PA=0x908414000ULL']
             entry.ck.run_logged(cmd, cwd, env, out / f'board-{attempt}.log')
             entry.ck.run_logged(link + ['-o', 'mach.unstripped'] + flags[-1:] + libs, out, env, out / f'link-{attempt}.log')
@@ -1634,7 +3075,7 @@ ace6_cam_v57_patch_dict(IORegistryEntry *entry, OSDictionary *dict)
         else:
             raise RuntimeError('kernel and helper disk layout did not converge')
     report = {'kernel_sha256': resident.digest(out / 'mach.k90-board.bin'), 'geometry': geometry,
-              'md0': '0x908000000', 'md1': hex(md1), 'md1_size': '0xf00000', 'top': '0x908414000',
+              'md0': '0x908000000', 'md1': hex(md1), 'md1_size': '0x1200000', 'top': '0x908414000',
               'device_tested': False}
     (out / 'review.json').write_text(json.dumps(report, indent=2) + '\n')
     return out

@@ -19,9 +19,9 @@
  * mapped to full 8192x6144 sensor space at xOff=1536, yOff=1152, fullW=5120, fullH=3840.
  */
 
-#define PDAF_PD_WIDTH             2560u
-#define PDAF_PD_HEIGHT            480u
-#define PDAF_PD_STRIDE            3200u
+#define PDAF_PD_WIDTH             1728u
+#define PDAF_PD_HEIGHT            324u
+#define PDAF_PD_STRIDE            2160u
 #define PDAF_MAX_BYTES            (PDAF_PD_STRIDE * PDAF_PD_HEIGHT)
 #define PDAF_BLACK_LEVEL          64
 #define PDAF_SEARCH_RANGE         16
@@ -31,16 +31,16 @@
 #define PDAF_DCC_W                8u
 #define PDAF_DCC_H                6u
 #define PDAF_DCC_COUNT            (PDAF_DCC_W * PDAF_DCC_H)
-#define PDAF_EEPROM_MIN_BYTES     0x1773u
+#define PDAF_EEPROM_MIN_BYTES     0x0d20u
 #define PDAF_EEPROM_READ_BYTES    0x1840u
 
-#define PDAF_CONF_MIN             120u
-#define PDAF_CONVERGE_DAC         12.0f
-#define PDAF_DEFOCUS_TRIGGER_DAC  40.0f
-#define PDAF_MAX_ITERS            3u
-#define PDAF_MODE24_SCALE_X       2.0f   /* PDConfigData[6] scaleX=2.0 (2 sensor px per L/R pair) */
+#define PDAF_CONF_MIN             65u
+#define PDAF_CONVERGE_DAC         14.0f
+#define PDAF_DEFOCUS_TRIGGER_DAC  28.0f
+#define PDAF_MAX_ITERS            2u
+#define PDAF_MODE24_SCALE_X       0.5f   /* Ace 6 IMX906 Mode 10: verified ~107 DAC/px (Q4 DCC * 0.5) */
 #define PDAF_AF_NEAR              16u
-#define PDAF_AF_FAR               700u
+#define PDAF_AF_FAR               930u
 
 struct pdaf_cal {
 	bool     valid;
@@ -68,6 +68,12 @@ pdaf_u16_be(const uint8_t *p)
 	return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
 }
 
+static uint16_t
+pdaf_u16_le(const uint8_t *p)
+{
+	return (uint16_t)(((uint16_t)p[1] << 8) | p[0]);
+}
+
 static bool
 pdaf_parse_eeprom(struct pdaf_cal *cal, const uint8_t *buf, size_t len)
 {
@@ -75,28 +81,26 @@ pdaf_parse_eeprom(struct pdaf_cal *cal, const uint8_t *buf, size_t len)
 	if (buf == NULL || len < PDAF_EEPROM_MIN_BYTES) {
 		return false;
 	}
-	if (buf[0x0001u] != 0x10u) {
-		return false;
+	/* Ace 6 ktmMain_eeprom (0x50): GainMap L=0x0940 (17x13 u16), R=0x0afa (17x13 u16), DCC H=0x0cc0 (8x6 int16 Q4). */
+	uint32_t ok_le = 0, ok_be = 0;
+	for (uint32_t i = 0; i < PDAF_GAIN_COUNT; i++) {
+		uint16_t vle = pdaf_u16_le(buf + 0x0940u + i * 2u);
+		uint16_t vbe = pdaf_u16_be(buf + 0x0940u + i * 2u);
+		if (vle >= 64u && vle <= 2048u) ok_le++;
+		if (vbe >= 64u && vbe <= 2048u) ok_be++;
 	}
-	uint16_t gw = pdaf_u16_be(buf + 0x0eefu);
-	uint16_t gh = pdaf_u16_be(buf + 0x0ef1u);
-	if (gw != PDAF_GAIN_W || gh != PDAF_GAIN_H) {
-		return false;
-	}
-	uint16_t macro = pdaf_u16_be(buf + 0x002du);
-	uint16_t inf = pdaf_u16_be(buf + 0x0031u);
-	if (macro > 1023u || inf > 1023u || macro == inf) {
-		return false;
-	}
-	cal->dac_macro = macro;
-	cal->dac_inf = inf;
+	bool use_le = ok_le >= ok_be;
+	uint16_t (*rd16)(const uint8_t *) = use_le ? pdaf_u16_le : pdaf_u16_be;
+
+	uint16_t af_a = rd16(buf + 0x0092u);
+	uint16_t af_b = rd16(buf + 0x0096u);
+	cal->dac_inf = (af_a <= 1023u) ? af_a : 200u;
+	cal->dac_macro = (af_b <= 1023u) ? af_b : 800u;
 
 	uint64_t sum_l = 0, sum_r = 0;
 	for (uint32_t i = 0; i < PDAF_GAIN_COUNT; i++) {
-		cal->gain_l[i] = pdaf_u16_be(buf + 0x0ef3u + i * 2u);
-		cal->gain_r[i] = pdaf_u16_be(buf + 0x10adu + i * 2u);
-		cal->gain_t[i] = pdaf_u16_be(buf + 0x1399u + i * 2u);
-		cal->gain_b[i] = pdaf_u16_be(buf + 0x1553u + i * 2u);
+		cal->gain_l[i] = rd16(buf + 0x0940u + i * 2u);
+		cal->gain_r[i] = rd16(buf + 0x0afau + i * 2u);
 		sum_l += cal->gain_l[i];
 		sum_r += cal->gain_r[i];
 	}
@@ -105,10 +109,9 @@ pdaf_parse_eeprom(struct pdaf_cal *cal, const uint8_t *buf, size_t len)
 	}
 	double dcc_abs_sum = 0.0;
 	for (uint32_t i = 0; i < PDAF_DCC_COUNT; i++) {
-		int16_t dh = (int16_t)pdaf_u16_be(buf + 0x126du + i * 2u);
-		int16_t dv = (int16_t)pdaf_u16_be(buf + 0x1713u + i * 2u);
+		int16_t dh = (int16_t)rd16(buf + 0x0cc0u + i * 2u);
 		cal->dcc_h[i] = (float)dh / 16.0f;
-		cal->dcc_v[i] = (float)dv / 16.0f;
+		cal->dcc_v[i] = 0.0f;
 		dcc_abs_sum += fabs((double)cal->dcc_h[i]);
 	}
 	if (dcc_abs_sum < 1.0) {
@@ -173,17 +176,17 @@ pdaf_bilerp_f32(const float *grid, uint32_t gw, uint32_t gh, float u, float v)
 	return a * (1.0f - ty) + b * ty;
 }
 
-/* Map normalized Mode 24 ROI coordinate to full 8192x6144 sensor normalized coordinate. */
+/* Map normalized Mode 10 ROI coordinate to full 8192x6144 sensor normalized coordinate (xOff=0, yOff=0). */
 static float
 pdaf_mode24_u(float norm_x)
 {
-	return (1536.0f + norm_x * 5120.0f) / 8192.0f;
+	return norm_x;
 }
 
 static float
 pdaf_mode24_v(float norm_y)
 {
-	return (1152.0f + norm_y * 3840.0f) / 6144.0f;
+	return norm_y;
 }
 
 /*
@@ -291,7 +294,7 @@ pdaf_measure(const struct pdaf_cal *cal, const struct annibale_camera_frame *f, 
 			sad[d + PDAF_SEARCH_RANGE] += acc;
 		}
 	}
-	if (samples == 0 || signal_sum / (double)samples < 8.0) {
+	if (samples == 0 || signal_sum / (double)samples < 4.0) {
 		return false;
 	}
 

@@ -31,7 +31,19 @@ PORT = ROOT / "hackios-xnu-kernel"
 USERLAND = ROOT / "hackios-xnu-userland"
 APFS = Path("bsd/miscfs/apfs")
 PORT_SOURCE = PORT / "xnu/files" / APFS
-BUILD_SOURCE = ROOT.parent / "ace6-work/out/ace6/kernel-src/xnu-src/xnu-12377.121.6" / APFS
+def _find_kernel_src() -> Path:
+    env = os.environ.get("ACE6_KERNEL_SRC")
+    if env:
+        return Path(env).expanduser()
+    rel = Path("out/ace6/kernel-src/xnu-src/xnu-12377.121.6")
+    for base in (ROOT, ROOT.parent / "ace6-work", ROOT.parent / "ace6-mac/ace6-work"):
+        cand = base / rel
+        if cand.is_dir():
+            return cand
+    return ROOT / rel
+
+
+BUILD_SOURCE = _find_kernel_src() / APFS
 BUILDER = USERLAND / "tools/apfs/build-tool.sh"
 CHECKSUM_FUNCTION = "5918806b4b8857a0e56045e4af0e791a63b498347e9068deede39bcb59feea81"
 CD = "1bb19abc5bdca82ba3c74477c6fb8f1cbcb30ea8c8e24e3a1cede34361374d34"
