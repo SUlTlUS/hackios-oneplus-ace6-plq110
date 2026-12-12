@@ -9,6 +9,7 @@
 | XNU 12377 内核与 Ace 6 板级覆盖 | macOS + Xcode（iPhoneOS SDK 26.x） | `tools/ace6/mac/ram/k90_board_kernel.py` 基于基线编译数据库增量重编并链接 |
 | 用户态工具、注入库（arm64e）与 APFS 辅助卷 | macOS + Xcode (`clang` / `codesign`) | `tools/ace6/mac/local/patch_md1_align.py` 编译注入库并调用 `mkapfs.py` |
 | Mu-Silicium UEFI (`plq110Pkg`) 与 `boot.img` | LLVM (`clang` / `lld-link` / `llvm-objcopy`)、GNU make、EDK2 BaseTools、Python 3 | `tools/ace6/mac/local/k90_mu_package.py` 打包原厂高通 USB DXE 栈、UEFI FD、XNUP 载荷与 AVB 页脚 |
+| Android 辅助工具 | 支持 AArch64 Linux 目标的 Clang 与 `ld.lld` | 将 LLVM 的 `bin` 目录加入 `PATH` 后运行 `tools/release/build-all.sh android` |
 | Mesa / AIR 或 Linux 工具（可选） | Docker（见 [docker/README.md](../docker/README.md)） | 与 K90 上游共享容器环境 |
 
 同时需要安装 `adb`、`fastboot` 与 Git。
@@ -70,7 +71,7 @@ python3 tools/ace6/mac/local/k90_loader_candidate.py
 python3 tools/ace6/mac/local/patch_md1_align.py
 ```
 
-输出新的 `out/ace6/mac-build/ios-volumes-align-*/ace6-ios-md1.apfs`（自动发现最新基线卷，也可通过 `--src-dir` / `--md0` 显式指定）。
+输出新的 `out/ace6/mac-build/ios-volumes-align-*/ace6-ios-md1.apfs` 与对应的 `root/`（自动发现最新基线卷，也可通过 `--src-dir` / `--md0` 显式指定）。`root/` 包含本机固件和 iOS 文件，仅用于本地构建，不得提交或直接分发。
 
 ### 4.2 构建 Ace 6 板级内核
 
@@ -154,14 +155,19 @@ PYTHONPATH=tools/ace6:tools/ace6/mac/local python3 -m unittest \
 
 ## 7. 生成 Release 包
 
-完成内核、辅助卷与 Mu-Silicium UEFI 构建并验收后，可在 macOS 上调用 `tools/release/build-release.py` 生成面向 macOS 与 Linux 用户的 Release 包（自动剔除所有 Apple IPSW 与一加专有固件，仅保留开源代码、预编译 `SILICIUM_UEFI.fd`、`boot-shim.bin`、`kernel.bin`、`flashboot.apfs` 及配方文件 `local-files.plist`）：
+完成内核、辅助卷与 Mu-Silicium UEFI 构建并验收后，可在 macOS 上调用 `tools/release/build-release.py` 生成面向 macOS 与 Linux 用户的 Release 包。发布包不得包含 Apple IPSW 或一加专有固件；脚本将原厂高通 DXE 和配置从 Mu 固件模板中移除，并记录供用户本机重建的配方。
 
 ```sh
 python3 tools/release/build-release.py v0.1.0 \
   --mu-dir out/ace6/mac-build/ace6-k90-mu-<id> \
   --root-dir out/ace6/mac-build/ios-volumes-align-<id>/root \
   --ipsw-dir out/ace6/inputs/ios26-23G90 \
+  --uefi-img out/ace6/private/uefi.img \
   -o out/release
 ```
 
 产物为 `out/release/hackios-ace6-v0.1.0.tar.gz` 与同名 `.sha256`。打包前脚本会自动校验 `boot-shim.bin` 的纯 Python 修补往返一致性，并扫描禁止包含本机家目录路径或 SSH 密钥。用户解包后可按[体验说明](user-guide.md)在 macOS 或 Linux 上使用 `tools/release/assemble.py` 完成本机固件合成与刷机。
+
+打包需要 `os.dmg`、`systemos.dmg`、`appos.dmg`、对应的 iOS 提取目录和 `hackios-xnu-userland/ios26/rootfs.slt`。`--root-dir` 必须与 Mu 清单中的辅助卷来自同一次构建；脚本按该卷记录的块数、时间与文件名重新打包并校验字节一致，旧版未记录这些参数的卷需要重新构建。
+
+构建时提供的原厂 `uefi.img` 必须与 Mu 构建所用的 DXE 一致。发布脚本检查每个 DXE、依赖表达式和原厂配置并验证重建；用户合成时也要提供包含相同文件的本机 UEFI 镜像，不匹配时会停止。相机传感器表与调校使用配方，由用户从手机读取模组和调校文件后在本机生成。

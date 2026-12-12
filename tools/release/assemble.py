@@ -41,6 +41,7 @@ RELEASE = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(RELEASE / "tools/ace6"))
 import ace6_camera  # noqa: E402
+import ace6_dxe  # noqa: E402
 import ace6_shim  # noqa: E402
 import hardware  # noqa: E402
 import localfiles  # noqa: E402
@@ -206,12 +207,18 @@ def firmware(args, recipes, work: Path) -> dict[str, bytes]:
                     stdout=subprocess.DEVNULL)
                 files[r["name"]] = out.read_bytes()
         elif src == "camera-tuning":
-            tuned, module = (args.camera or Path()) / r["tuned"], (args.camera or Path()) / r["module"]
-            for f in (tuned, module):
+            tuned = (args.camera or Path()) / r["tuned"]
+            inputs = [tuned]
+            if "module" in r:
+                inputs.append((args.camera or Path()) / r["module"])
+            for f in inputs:
                 if args.camera is None or not f.is_file():
                     raise SystemExit(f"this release requires --camera DIR with the phone's {f.name}")
             out = work / r["name"]
-            run([sys.executable, K / "tools/camtuning.py", tuned, out, module, r["mode"]],
+            cmd = [sys.executable, K / "tools/camtuning.py", tuned, out]
+            if "module" in r:
+                cmd.extend([inputs[1], r["mode"]])
+            run(cmd,
                 stdout=subprocess.DEVNULL)
             files[r["name"]] = out.read_bytes()
     return files
@@ -358,9 +365,17 @@ def pull_firmware(serial: str | None, output: Path) -> None:
     dev = resolve_adb_serial(serial)
     output.mkdir(parents=True, exist_ok=True)
     priv = output / "private"
-    if not (priv / "runtime.dtb").is_file():
-        say("capturing runtime.dtb and iomem.txt")
-        run([sys.executable, RELEASE / "tools/ace6/capture.py", "--serial", dev, "--out", priv])
+    if not (priv / "runtime.dtb").is_file() or not (priv / "uefi.img").is_file():
+        say("capturing runtime.dtb and stock UEFI from the active slot")
+        with tempfile.TemporaryDirectory(prefix="ace6-capture-") as tmp:
+            captured = Path(tmp) / "private"
+            run([sys.executable, RELEASE / "tools/ace6/capture.py", "--serial", dev, "--firmware", "--out", captured])
+            priv.mkdir(parents=True, exist_ok=True)
+            for name in ("runtime.dtb", "iomem.txt", "uefi.img"):
+                dst = priv / name
+                if not dst.exists():
+                    shutil.copyfile(captured / name, dst)
+                    dst.chmod(0o600)
     export_wifi_mac(dev, output / "wifi-mac.txt")
 
     cam_dir = output / "camera"
@@ -369,6 +384,10 @@ def pull_firmware(serial: str | None, output: Path) -> None:
         ("/odm/firmware/gen80000_zap.mbn", output / "gen80000_zap.mbn"),
         ("/odm/lib64/camera/com.qti.sensormodule.ktmFront.bin", cam_dir / "com.qti.sensormodule.ktmFront.bin"),
         ("/odm/lib64/camera/com.qti.sensormodule.ktmMain.bin", cam_dir / "com.qti.sensormodule.ktmMain.bin"),
+        ("/odm/lib64/camera/com.qti.sensormodule.ktmWideF.bin", cam_dir / "com.qti.sensormodule.ktmWideF.bin"),
+        ("/odm/lib64/camera/com.qti.tuned.ktmFront.bin", cam_dir / "com.qti.tuned.ktmFront.bin"),
+        ("/odm/lib64/camera/com.qti.tuned.ktmMain.bin", cam_dir / "com.qti.tuned.ktmMain.bin"),
+        ("/odm/lib64/camera/com.qti.tuned.ktmWide.bin", cam_dir / "com.qti.tuned.ktmWide.bin"),
     ):
         say(f"pulling {remote}")
         run(["adb", "-s", dev, "pull", remote, local], stdout=subprocess.DEVNULL)
@@ -436,7 +455,8 @@ def add_avb_footer(src_img: Path, dst_img: Path, source_sha256: str) -> None:
 
 
 def seal_ace6_boot(manifest: dict, root_image: Path, dtb_bytes: bytes, ram_out: Path,
-                   boot_out: Path, work: Path, display: str, wifi_mac: str | None) -> None:
+                   boot_out: Path, work: Path, display: str, wifi_mac: str | None,
+                   fd_bytes: bytes | None = None) -> None:
     """Seal kernel + md0 + md1 into carrier.xnup, patch boot-shim, and emit ram-verify.img + boot-ios.img."""
     identity = manifest.get("identity", "v54")
     full_cmd = cmdline_for_device(display, wifi_mac, manifest.get("extra_cmdline", ""))
@@ -451,7 +471,7 @@ def seal_ace6_boot(manifest: dict, root_image: Path, dtb_bytes: bytes, ram_out: 
         f"rdimage={RELEASE / 'payload/flashboot.apfs'}",
     ], stdout=subprocess.DEVNULL)
     carrier = carrier_path.read_bytes()
-    fd = (RELEASE / "payload/SILICIUM_UEFI.fd").read_bytes()
+    fd = fd_bytes if fd_bytes is not None else (RELEASE / "payload/SILICIUM_UEFI.fd").read_bytes()
     shim_meta = manifest["shim"]
     shim_template = (RELEASE / "payload/boot-shim.bin").read_bytes()
     shim = ace6_shim.patch_shim(
@@ -492,6 +512,9 @@ def build(args) -> None:
     manifest, recipes = load_release()
     wifi_mac = check_wifi_mac_input(manifest, args.wifi_mac_file)
     seven = seven_zip()
+    uefi_image = getattr(args, "uefi", None)
+    if manifest.get("dxe_recipe") and (uefi_image is None or not uefi_image.is_file()):
+        raise SystemExit("this release requires --uefi FILE captured from the phone's active UEFI partition")
 
     for name in DMGS:
         dmg = args.ipsw / f"{name}.dmg"
@@ -544,10 +567,14 @@ def build(args) -> None:
         tree_sha = localfiles.tree_digest_from_entries(staging, entries)
 
         root_image = args.output / "root.apfs"
+        image_name = manifest.get("apfs_image_name", "root.apfs")
+        if not isinstance(image_name, str) or Path(image_name).name != image_name or image_name in ("", ".", ".."):
+            raise SystemExit("invalid APFS image name in release manifest")
+        packed_image = work / image_name
         mkapfs_cmd = [
             sys.executable, U / "tools/apfs/mkapfs.py",
             "-z", "--plain", "fw",
-            "-o", root_image,
+            "-o", packed_image,
         ]
         if manifest.get("md1_blocks"):
             mkapfs_cmd.extend(["--blocks", str(manifest["md1_blocks"])])
@@ -555,6 +582,7 @@ def build(args) -> None:
             mkapfs_cmd.extend(["--time", str(manifest["apfs_time"])])
         mkapfs_cmd.append(f"{manifest['volume']}={staging},manifest={apfs_manifest}")
         run(mkapfs_cmd, stdout=subprocess.DEVNULL)
+        shutil.copyfile(packed_image, root_image)
 
         expected = manifest["expected"]
         same_fw = all(localfiles.sha256(fw[n]) == h for n, h in expected["firmware_sha256"].items())
@@ -565,7 +593,19 @@ def build(args) -> None:
         say("sealing Ace 6 Mu-Silicium boot-ios.img (96 MiB + AVB footer)")
         ram_img = args.output / "ram-verify.img"
         boot_img = args.output / "boot-ios.img"
-        seal_ace6_boot(manifest, root_image, dtb_bytes, ram_img, boot_img, work, args.display, wifi_mac)
+        fd_bytes = None
+        if manifest.get("dxe_recipe"):
+            say("reconstructing UEFI from this phone's firmware")
+            try:
+                fd_bytes = ace6_dxe.restore((RELEASE / "payload/uefi-outer.template").read_bytes(),
+                                            (RELEASE / "payload/uefi-inner.template").read_bytes(),
+                                            manifest["dxe_recipe"], uefi_image.read_bytes())
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise SystemExit(f"cannot reconstruct UEFI: {exc}") from exc
+        if fd_bytes is None:
+            seal_ace6_boot(manifest, root_image, dtb_bytes, ram_img, boot_img, work, args.display, wifi_mac)
+        else:
+            seal_ace6_boot(manifest, root_image, dtb_bytes, ram_img, boot_img, work, args.display, wifi_mac, fd_bytes)
 
     say(f"{root_image}: {root_image.stat().st_size} bytes, SHA-256 {root_sha}")
     say(f"{ram_img}: {ram_img.stat().st_size} bytes, SHA-256 {digest(ram_img)}")
@@ -607,6 +647,7 @@ def main() -> None:
     p = sub.add_parser("build", help="make root.apfs, ram-verify.img and boot-ios.img")
     p.add_argument("--ipsw", type=Path, required=True, help="directory with os.dmg, systemos.dmg, appos.dmg")
     p.add_argument("--dtb", type=Path, required=True, help="this PLQ110's runtime.dtb (from capture.py)")
+    p.add_argument("--uefi", type=Path, help="this PLQ110's stock uefi.img (from pull-fw)")
     p.add_argument("--wifi-mac-file", type=Path, help="file containing this phone's permanent Wi-Fi MAC")
     p.add_argument("--modem", type=Path, required=True, help="this phone's modem_a image (.img or .img.gz)")
     p.add_argument("--bluetooth", type=Path, required=True, help="this phone's bluetooth_a image (.img or .img.gz)")

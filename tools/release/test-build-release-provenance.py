@@ -3,9 +3,11 @@
 import importlib.util
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -54,6 +56,34 @@ class BuildReleaseProvenanceTest(unittest.TestCase):
         self.assertEqual(BR.CAMERA_PROFILES["camera-ovx8000-wide-mode24.tab"],
                          ("com.qti.sensormodule.ktmMain.bin", "back"))
 
+    def test_camera_firmware_recipes_capture_local_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fw = root / "fw"
+            fw.mkdir()
+            for name in (*BR.CAMERA_TUNINGS, *BR.CAMERA_PROFILES):
+                (fw / name).write_bytes(b"firmware fixture")
+            with mock.patch.object(BR, "ios_index", return_value={}):
+                recipes, _ = BR.split(root)
+            for name, tuned in BR.CAMERA_TUNINGS.items():
+                self.assertEqual(recipes[f"fw/{name}"]["tuned"], tuned)
+            for name, (module, role) in BR.CAMERA_PROFILES.items():
+                self.assertEqual((recipes[f"fw/{name}"]["module"], recipes[f"fw/{name}"]["role"]),
+                                 (module, role))
+
+    def test_firmware_preflight_accepts_camera_and_rejects_unknown_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fw = Path(tmp) / "fw"
+            fw.mkdir()
+            (fw / "hmtnv20.b0202").write_bytes(b"bluetooth")
+            self.assertEqual(BR.firmware_source("hmtnv20.b0202"), "bluetooth")
+            BR.check_firmware_recipes(Path(tmp))
+            (fw / "camera-ov20b40.isp").write_bytes(b"camera")
+            BR.check_firmware_recipes(Path(tmp))
+            (fw / "unknown.bin").write_bytes(b"unknown")
+            with self.assertRaisesRegex(SystemExit, "unknown firmware"):
+                BR.check_firmware_recipes(Path(tmp))
+
     def test_ace6_shim_patch_roundtrip(self):
         old_n, new_n = 41290504, 42100000
         tmpl = bytearray(288)
@@ -83,6 +113,22 @@ class BuildReleaseProvenanceTest(unittest.TestCase):
             (bundle / "leak.txt").write_text(str(Path.home()) + "/secret\n")
             with self.assertRaises(SystemExit):
                 BR.check_privacy(bundle)
+
+    def test_root_image_verification_detects_modified_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "root"
+            root.mkdir()
+            (root / "example").write_bytes(b"original")
+            image = base / "ace6-ios-md1.apfs"
+            manifest = {"md1_blocks": 512, "apfs_time": 1683900000}
+            subprocess.run([sys.executable, str(BR.U / "tools/apfs/mkapfs.py"), "-z", "--plain", "fw",
+                            "--blocks", "512", "--time", str(manifest["apfs_time"]), "-o", str(image),
+                            f"PLQ110iOS={root}"], check=True, stdout=subprocess.DEVNULL)
+            self.assertEqual(BR.verify_root_image(root, image, manifest), (512, 1683900000))
+            (root / "example").write_bytes(b"modified")
+            with self.assertRaisesRegex(SystemExit, "does not reproduce"):
+                BR.verify_root_image(root, image, manifest)
 
 
 if __name__ == "__main__":

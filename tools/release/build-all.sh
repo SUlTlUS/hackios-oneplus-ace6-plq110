@@ -49,10 +49,14 @@ mu() {
 		--identity v54 \
 		--display "$ACE6_DISPLAY" \
 		--dtb "$ACE6_DTB" \
-		"${extra[@]}"
+		${extra[@]+"${extra[@]}"}
 }
 
 android() {
+	if ! command -v ld.lld >/dev/null 2>&1; then
+		echo "Android tools require ld.lld on PATH (install LLVM/LLD and add its bin directory)." >&2
+		return 1
+	fi
 	bash "$R/hackios-xnu-kernel/tools/android/build.sh"
 }
 

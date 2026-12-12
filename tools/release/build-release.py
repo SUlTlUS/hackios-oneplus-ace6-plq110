@@ -11,6 +11,7 @@ Inputs (produced by docs/development.md on macOS):
   --root-dir DIR   The unpacked md1 root tree matching root.apfs.
   --ipsw-dir DIR   Directory containing decrypted os.dmg, systemos.dmg, appos.dmg
                    (default: out/ace6/inputs/ios26-23G90).
+  --uefi-img FILE  Stock UEFI image matching the Mu build; used locally to make a DXE recipe.
 
 Output:
   DIR/hackios-ace6-VERSION/           Unpacked release bundle (Windows / macOS / Linux)
@@ -42,6 +43,7 @@ K = REPO / "hackios-xnu-kernel"
 U = REPO / "hackios-xnu-userland"
 sys.path.insert(0, str(HERE))
 import ace6_shim  # noqa: E402
+import ace6_dxe  # noqa: E402
 import localfiles  # noqa: E402
 from localfiles import file_sha256 as digest  # noqa: E402
 
@@ -73,13 +75,22 @@ VENDOR_FIRMWARE = {
     "hmtnv20.bin": "bluetooth",
     "camera-ov20b-front-mode4.tab": "camera",
     "camera-ovx8000-wide-mode24.tab": "camera",
+    "camera-ov08d10-uw-mode2.tab": "camera",
     "camera-ov20b40.isp": "camera-tuning",
     "camera-ovx8000.isp": "camera-tuning",
+    "camera-ov08d10.isp": "camera-tuning",
 }
 
 CAMERA_PROFILES = {
     "camera-ov20b-front-mode4.tab": ("com.qti.sensormodule.ktmFront.bin", "front"),
     "camera-ovx8000-wide-mode24.tab": ("com.qti.sensormodule.ktmMain.bin", "back"),
+    "camera-ov08d10-uw-mode2.tab": ("com.qti.sensormodule.ktmWideF.bin", "ultrawide"),
+}
+
+CAMERA_TUNINGS = {
+    "camera-ov20b40.isp": "com.qti.tuned.ktmFront.bin",
+    "camera-ovx8000.isp": "com.qti.tuned.ktmMain.bin",
+    "camera-ov08d10.isp": "com.qti.tuned.ktmWide.bin",
 }
 
 PLIST_SOURCES = {
@@ -100,6 +111,8 @@ BUNDLED_TOOLS = [
     "tools/release/localfiles.py",
     "tools/release/ace6_camera.py",
     "tools/release/ace6_shim.py",
+    "tools/release/ace6_dxe.py",
+    "tools/ace6/mac/local/extract_stock_dxes.py",
     "tools/ace6/hardware.py",
     "tools/ace6/capture.py",
     "tools/ace6/mac/local/ace6_mkpayload.py",
@@ -145,6 +158,10 @@ THIRD_PARTY_PROVENANCE = {
     "vendor-firmware-local-extract": {
         "files": sorted(VENDOR_FIRMWARE),
         "origin": "Extracted locally from the user's own PLQ110 device by assemble.py (not redistributed)",
+        "license": "Device vendor proprietary (not redistributed)",
+    },
+    "qualcomm-uefi-dxe-local-extract": {
+        "origin": "Extracted from the user's matching PLQ110 UEFI partition (not redistributed)",
         "license": "Device vendor proprietary (not redistributed)",
     },
 }
@@ -218,6 +235,27 @@ def read_ios(ref: str) -> bytes:
     return (IOS_VOLUMES[volume] / path).read_bytes()
 
 
+def firmware_source(name: str) -> str | None:
+    if re.fullmatch(r"hmt[a-zA-Z0-9_.-]+", name):
+        return "bluetooth"
+    return VENDOR_FIRMWARE.get(name)
+
+
+def check_firmware_recipes(root: Path) -> None:
+    """Reject firmware recipes that the release assembler cannot reconstruct."""
+    fw = root / "fw"
+    if not fw.is_dir():
+        return
+    for path in fw.iterdir():
+        if not path.is_file() or path.name in RELEASE_FIRMWARE:
+            continue
+        source = firmware_source(path.name)
+        if source is None:
+            raise SystemExit(f"fw/{path.name}: unknown firmware; add a verified local extraction recipe")
+        if source == "camera-tuning" and path.name not in CAMERA_TUNINGS:
+            raise SystemExit(f"fw/{path.name}: missing camera tuning reconstruction recipe")
+
+
 def split(root: Path):
     files = {rel: root / rel for rel, kind, _, _ in localfiles.tree(root) if kind == "file"}
     sizes = {p.stat().st_size for p in files.values() if p.stat().st_size > 8}
@@ -227,11 +265,14 @@ def split(root: Path):
         data = path.read_bytes()
         name = path.name
         if rel.startswith("fw/") and name not in RELEASE_FIRMWARE:
-            if name not in VENDOR_FIRMWARE:
+            source = firmware_source(name)
+            if source is None:
                 raise SystemExit(f"{rel}: unknown firmware; add to VENDOR_FIRMWARE or RELEASE_FIRMWARE")
-            recipes[rel] = {"kind": "firmware", "name": name, "source": VENDOR_FIRMWARE[name]}
+            recipes[rel] = {"kind": "firmware", "name": name, "source": source}
             if name in CAMERA_PROFILES:
                 recipes[rel]["module"], recipes[rel]["role"] = CAMERA_PROFILES[name]
+            if name in CAMERA_TUNINGS:
+                recipes[rel]["tuned"] = CAMERA_TUNINGS[name]
             continue
         same = [ref for ref in index.get(len(data), []) if read_ios(":".join(ref)) == data] if len(data) > 8 else []
         if same:
@@ -293,12 +334,31 @@ def write_tar(bundle: Path, archive: Path) -> None:
         tar.add(bundle, arcname=bundle.name, filter=clean)
 
 
+def verify_root_image(root: Path, image: Path, volumes: dict) -> tuple[int, int]:
+    """Rebuild the retained tree with the exact parameters used for the image."""
+    blocks = volumes.get("md1_blocks")
+    timestamp = volumes.get("apfs_time")
+    if not isinstance(blocks, int) or blocks <= 0 or not isinstance(timestamp, int) or timestamp <= 0:
+        raise SystemExit("volume manifest lacks md1_blocks/apfs_time; rebuild the md1 volume")
+    if image.stat().st_size != blocks * 4096:
+        raise SystemExit("md1 image size differs from its volume manifest")
+    with tempfile.TemporaryDirectory(prefix="ace6-release-root-") as tmp:
+        rebuilt = Path(tmp) / image.name
+        run([sys.executable, U / "tools/apfs/mkapfs.py", "-z", "--plain", "fw", "--blocks", blocks,
+             "--time", timestamp, "-o", rebuilt, f"PLQ110iOS={root}"], stdout=subprocess.DEVNULL)
+        if digest(rebuilt) != digest(image):
+            raise SystemExit("root tree does not reproduce md1 image; rebuild the volume and Mu package")
+    return blocks, timestamp
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("version", help="vMAJOR.MINOR.PATCH")
     ap.add_argument("--mu-dir", type=Path, required=True, help="ace6-k90-mu-* directory")
     ap.add_argument("--root-dir", type=Path, required=True, help="unpacked md1 root directory")
     ap.add_argument("--ipsw-dir", type=Path, default=REPO / "out/ace6/inputs/ios26-23G90")
+    ap.add_argument("--uefi-img", type=Path, default=REPO / "out/ace6/private/uefi.img",
+                    help="local stock UEFI image matching the Mu build")
     ap.add_argument("-o", "--output", type=Path, default=REPO / "out/release")
     ap.add_argument("--allow-dirty", action="store_true")
     args = ap.parse_args()
@@ -307,6 +367,8 @@ def main() -> None:
 
     mu_dir = args.mu_dir.resolve(strict=True)
     mu_man = json.loads((mu_dir / "manifest.json").read_text(encoding="utf-8"))
+    if not mu_man.get("stock_qcom_drivers"):
+        raise SystemExit("Mu manifest does not list the stock Qualcomm DXE drivers")
     fd_path = mu_dir / "SILICIUM_UEFI.fd"
     ram_path = mu_dir / "ram-verify.img"
     carrier_path = mu_dir / "carrier.xnup"
@@ -315,12 +377,24 @@ def main() -> None:
     md0_path = vols_dir / "ace6-ios-md0.apfs"
     md1_path = vols_dir / "ace6-ios-md1.apfs"
 
-    for p in (fd_path, ram_path, carrier_path, kernel_path, md0_path, md1_path, args.root_dir, IOS / "rootfs.slt"):
+    for p in (fd_path, ram_path, carrier_path, kernel_path, md0_path, md1_path, args.root_dir, IOS / "rootfs.slt", args.uefi_img):
         if not p.exists():
             raise SystemExit(f"{p}: missing required build artifact")
+    check_firmware_recipes(args.root_dir)
+    for name in ("os", "systemos", "appos"):
+        if not (args.ipsw_dir / f"{name}.dmg").is_file() or not IOS_VOLUMES[name].is_dir():
+            raise SystemExit(f"missing {name}.dmg or extracted iOS {name} tree; prepare the IPSW inputs first")
 
     commits = sources(args.allow_dirty)
+    volumes_manifest = json.loads((vols_dir / "manifest.json").read_text(encoding="utf-8"))
+    md1_blocks, apfs_time = verify_root_image(args.root_dir, md1_path, volumes_manifest)
     fd_bytes = fd_path.read_bytes()
+    try:
+        fd_outer, fd_inner, fd_recipe = ace6_dxe.build_template(fd_bytes, args.uefi_img.read_bytes(),
+                                                                 mu_man["stock_qcom_drivers"])
+        ace6_dxe.restore(fd_outer, fd_inner, fd_recipe, args.uefi_img.read_bytes())
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise SystemExit(f"cannot build DXE recipe: {exc}") from exc
     carrier_bytes = carrier_path.read_bytes()
     shim_bytes = extract_shim_from_ram_image(ram_path, fd_bytes, carrier_bytes)
 
@@ -350,7 +424,8 @@ def main() -> None:
     (bundle / "payload").mkdir()
     shutil.copyfile(kernel_path, bundle / "payload/kernel.bin")
     shutil.copyfile(md0_path, bundle / "payload/flashboot.apfs")
-    shutil.copyfile(fd_path, bundle / "payload/SILICIUM_UEFI.fd")
+    (bundle / "payload/uefi-outer.template").write_bytes(fd_outer)
+    (bundle / "payload/uefi-inner.template").write_bytes(fd_inner)
     (bundle / "payload/boot-shim.bin").write_bytes(shim_bytes)
 
     for rel in BUNDLED_TOOLS:
@@ -385,8 +460,11 @@ def main() -> None:
             "dmg_bytes": {n: (args.ipsw_dir / f"{n}.dmg").stat().st_size for n in ("os", "systemos", "appos")},
         },
         "volume": "PLQ110iOS",
-        "md1_blocks": 3840,
+        "md1_blocks": md1_blocks,
+        "apfs_time": apfs_time,
+        "apfs_image_name": md1_path.name,
         "requires_factory_wifi_mac": True,
+        "dxe_recipe": fd_recipe,
         "shim": {
             "template_xnup_bytes": len(carrier_bytes),
             "fd_bytes": len(fd_bytes),

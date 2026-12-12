@@ -710,6 +710,7 @@ def main():
     for path in disabled:
         assert v2.lookup(path) is None, f"Still present: {path}"
     iv._verify_metal_job_configs(md1_img)
+    root_dst.rename(out / "root")
     shutil.rmtree(work)
 
     md0_data = (out / "ace6-ios-md0.apfs").read_bytes()
@@ -723,6 +724,8 @@ def main():
         "md1_path": str(md1_img),
         "md1_sha256": lv._sha(md1_data),
         "md1_bytes": len(md1_data),
+        "md1_blocks": md1_blocks,
+        "apfs_time": iv.APFS_TIME,
         "mkapfs_output": mk_out.splitlines()[-1] if mk_out else "",
         "disabled_daemons": disabled,
         "xpc_removed": xpc_removed,
