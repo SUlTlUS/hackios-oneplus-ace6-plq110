@@ -6,7 +6,8 @@
 
 | 编号 | 主题 | 当前状态 | 下一步与验收标准 |
 |---|---|---|---|
-| **A3** | **内置麦克风录音（WCD939x SoundWire）** | 待实现 | K90 使用直连 DMIC；Ace 6 音频节点为 `va-macro@7660000/va_swr_master/wcd939x-tx-slave` 与 `wcd939x_i2c@e`（`0xa8c000`）。需接入 `annibale_mic_init()`，枚举 `va_swr_master` 上的 `wcd939x-tx-slave` 并补最小 TX 录音通路。**验收**：`/annibale/bin/record_test` 录得有效非零音频样本。 |
+| **A3** | **内置麦克风录音（WCD939x SoundWire）** | 进行中 | K90 使用直连 DMIC；Ace 6 音频节点为 `va-macro@7660000/va_swr_master/wcd939x-tx-slave` 与 `wcd939x_i2c@e`（`0xa8c000`）。已合入 `annibale_mic_init()` 与 WCD939x 模拟麦通路（`AMIC1/AMIC5`），待实机验证。**验收**：`/annibale/bin/record_test` 录得有效非零音频样本。 |
+| **E1** | **内核补丁去基线化（从零独立编译）** | 待实现 | 当前 `k90_board_kernel.py` 依赖本地 `out/ace6/mac-build/` 历史增量对象（`k90-resident-kernel-*` / `launchd-kernel-*`）。需将 Ace 6 全部内核改动抽离为可直接应用于全新 `xnu-12377.121.6` 源码树的独立补丁脚本。**验收**：空 `out/` 目录下执行 `xnu26/apply.sh` + Ace 6 补丁 + `xnu26/build-macos.sh` 产出可启动内核。 |
 
 ## 2. 已完成并实机验收的对齐项
 

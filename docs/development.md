@@ -24,11 +24,31 @@
 - `tools/ace6/mac/local/k90_mu_package.py`：调用 `ace6_mkpayload.py` 组装 XNUP 载荷（`kernel` + `md0` + `md1` + `v54` 身份 + `1320x2868` 显示参数），编译 Mu-Silicium `SILICIUM_UEFI.fd`，生成 `ram-verify.img` 与带 AVB 页脚的 96 MiB `boot.img`。
 - `tools/ace6/mac/local/k90_flash_slot_b.py`：刷前校验（`preflight`）、内存验证（`ram-verify`）、`boot_b` 刷写激活（`flash-activate`）与安全回滚（`rollback`）。
 
-## 3. 增量构建流水线
+## 3. 首次初始化 XNU 源码树
+
+仓库不包含苹果 XNU 源码（与 K90 上游一致）。首次从零搭建开发环境时，先拉取苹果官方 `xnu-12377.121.6` 源码树并编译基线对象（生成 `compile_commands.json` 与 `BUILD/obj/DEVELOPMENT_ARM64_BCM2837/`）：
+
+```sh
+export XNU26_SRC="$PWD/out/ace6/kernel-src/xnu-src/xnu-12377.121.6"
+export XNU26_DEPS="$PWD/out/ace6/kernel-src/xnu-deps/26"
+export MACHINE=BCM2837 KERNEL_CONFIG=DEVELOPMENT
+
+bash hackios-xnu-kernel/xnu26/apply.sh "$XNU26_SRC"
+(cd hackios-xnu-kernel && bash xnu26/deps-macos.sh --stage1)
+(cd hackios-xnu-kernel && bash xnu26/build-macos.sh exporthdrs installhdrs)
+(cd hackios-xnu-kernel && bash xnu26/deps-macos.sh --stage2)
+(cd hackios-xnu-kernel && bash xnu26/build-macos.sh)
+```
+
+若本机已有先前构建好的 `xnu-12377.121.6` 源码树，可通过环境变量 `ACE6_KERNEL_SRC=/path/to/xnu-12377.121.6` 直接复用，无需重复下载与编译。
+
+> **当前过渡期说明**：`tools/ace6/mac/ram/k90_board_kernel.py` 目前仍以本地增量链接方式替换基线 `.o` 文件（依赖维护者工作区 `out/ace6/mac-build/` 下的 `k90-resident-kernel-*` 与 `launchd-kernel-*` 基线对象）。将 Ace 6 全部内核改动抽离为可直接打在全新 `xnu-12377.121.6` 源码树上的独立补丁脚本已列入[待办与候选](backlog/README.md)（`E1`）；普通体验用户无需源码编译，直接使用 Releases 预构建包即可。
+
+## 4. 增量构建流水线
 
 在工作区根目录依次执行三步：
 
-### 3.1 构建 `md1` 辅助卷
+### 4.1 构建 `md1` 辅助卷
 
 ```sh
 python3 tools/ace6/mac/local/patch_md1_align.py
@@ -36,7 +56,7 @@ python3 tools/ace6/mac/local/patch_md1_align.py
 
 输出新的 `out/ace6/mac-build/ios-volumes-align-*/ace6-ios-md1.apfs`（自动核对所有文件 SHA-256 与 Metal 配置）。
 
-### 3.2 构建 Ace 6 板级内核
+### 4.2 构建 Ace 6 板级内核
 
 ```sh
 python3 tools/ace6/mac/ram/k90_board_kernel.py
@@ -44,13 +64,13 @@ python3 tools/ace6/mac/ram/k90_board_kernel.py
 
 输出新的 `out/ace6/mac-build/k90-board-kernel-*/mach.k90-board.bin` 与 `review.json`（自动迭代收敛内核与 `md1` 物理布局）。
 
-### 3.3 封装 Mu-Silicium `boot.img`
+### 4.3 封装 Mu-Silicium `boot.img`
 
 `k90_mu_package.py` 默认自动发现最新构建的 `loader-candidate.efi`、`mach.k90-board.bin` 与 `ios-volumes-align-*` 目录，也支持通过 `--loader`、`--kernel`、`--volumes`、`--dtb`、`--wifi-mac-file` 显式指定本机输入（不硬编码任何单机哈希或 MAC）：
 
 ```sh
 python3 tools/ace6/mac/local/k90_mu_package.py \
-  --tag osmuv54r \
+  --tag osmuv54u \
   --identity v54 \
   --display 1320x2868 \
   --dtb out/ace6/private/runtime.dtb \
@@ -63,9 +83,9 @@ python3 tools/ace6/mac/local/k90_mu_package.py \
 - `ram-verify.img`：用于 `fastboot boot` 内存验证的镜像。
 - `manifest.json`：记录所有组件 SHA-256、`ios_cmdline` 与内置原厂高通驱动列表。
 
-## 4. 刷入 `boot_b` 与活机调试
+## 5. 刷入 `boot_b` 与活机调试
 
-### 4.1 校验与刷入
+### 5.1 校验与刷入
 
 ```sh
 IMG=out/ace6/mac-build/ace6-k90-mu-<id>/boot.img
@@ -78,7 +98,7 @@ python3 tools/ace6/mac/local/k90_flash_slot_b.py flash-activate \
 
 刷入完成后手机会停在 B 槽 `xnuloader` 恢复态，执行 `fastboot -s xnuloader reboot` 即可冷启进入 iOS 26 桌面。
 
-### 4.2 活机日志与 `rsh.py` 调试
+### 5.2 活机日志与 `rsh.py` 调试
 
 B 槽 iOS 26 运行时，`xnuloader` USB 保持在线，可通过以下方式拉取内核/系统日志或在手机上执行命令：
 
@@ -99,7 +119,7 @@ python3 tools/k90auto/rsh.py - chmod 755 /private/var/tmp/diag_bin
 python3 tools/k90auto/rsh.py - /private/var/tmp/diag_bin
 ```
 
-## 5. 宿主单元测试
+## 6. 宿主单元测试
 
 无需连接手机即可验证 UFS GPT、写保护、loader 桥接与打包契约：
 
@@ -116,7 +136,7 @@ PYTHONPATH=tools/ace6:tools/ace6/mac/local python3 -m unittest \
   tools/ace6/test_gpt_inspect.py
 ```
 
-## 6. 生成 Release 包
+## 7. 生成 Release 包
 
 完成内核、辅助卷与 Mu-Silicium UEFI 构建并验收后，可在 macOS 上调用 `tools/release/build-release.py` 生成面向 macOS 与 Linux 用户的 Release 包（自动剔除所有 Apple IPSW 与一加专有固件，仅保留开源代码、预编译 `SILICIUM_UEFI.fd`、`boot-shim.bin`、`kernel.bin`、`flashboot.apfs` 及配方文件 `local-files.plist`）：
 

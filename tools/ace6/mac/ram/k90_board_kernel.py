@@ -84,7 +84,12 @@ def build():
         db = json.loads(recipes['compile_commands.json'])
         cc = subprocess.check_output(['/usr/bin/xcrun', '--find', 'clang'], text=True).strip()
         orig, cwd, args = launchd._recipe(db, cc, SOURCE, witness.DB.parent / 'iokit/DEVELOPMENT')
-        lines = (BASE / 'os.filelist').read_text().splitlines()
+        raw_lines = (BASE / 'os.filelist').read_text().splitlines()
+        build_marker = '/out/ace6/mac-build/'
+        lines = [
+            str(e.BUILD / ln.split(build_marker, 1)[1]) if build_marker in ln else ln
+            for ln in raw_lines
+        ]
         old = str(PLQ / 'GenericARMPE.cpo')
         e.require(lines.count(old) == 1, 'board object missing from kernel')
         lines[lines.index(old)] = str(out / 'GenericARMPE.cpo')
