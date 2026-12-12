@@ -24,9 +24,13 @@
 - `tools/ace6/mac/local/k90_mu_package.py`：调用 `ace6_mkpayload.py` 组装 XNUP 载荷（`kernel` + `md0` + `md1` + `v54` 身份 + `1320x2868` 显示参数），编译 Mu-Silicium `SILICIUM_UEFI.fd`，生成 `ram-verify.img` 与带 AVB 页脚的 96 MiB `boot.img`。
 - `tools/ace6/mac/local/k90_flash_slot_b.py`：刷前校验（`preflight`）、内存验证（`ram-verify`）、`boot_b` 刷写激活（`flash-activate`）与安全回滚（`rollback`）。
 
-## 3. 首次初始化 XNU 源码树
+## 3. 首次初始化源码树与 UEFI 前置
 
-仓库不包含苹果 XNU 源码（与 K90 上游一致）。首次从零搭建开发环境时，先拉取苹果官方 `xnu-12377.121.6` 源码树并编译基线对象（生成 `compile_commands.json` 与 `BUILD/obj/DEVELOPMENT_ARM64_BCM2837/`）：
+仓库不包含苹果 XNU 源码与 Mu-Silicium UEFI 源码（与 K90 上游一致）。首次从零搭建开发环境时，按以下两步初始化：
+
+### 3.1 初始化 XNU 源码树
+
+拉取苹果官方 `xnu-12377.121.6` 源码树并编译基线对象（生成 `compile_commands.json` 与 `BUILD/obj/DEVELOPMENT_ARM64_BCM2837/`）：
 
 ```sh
 export XNU26_SRC="$PWD/out/ace6/kernel-src/xnu-src/xnu-12377.121.6"
@@ -42,7 +46,17 @@ bash hackios-xnu-kernel/xnu26/apply.sh "$XNU26_SRC"
 
 若本机已有先前构建好的 `xnu-12377.121.6` 源码树，可通过环境变量 `ACE6_KERNEL_SRC=/path/to/xnu-12377.121.6` 直接复用，无需重复下载与编译。
 
-> **独立构建与增量构建**：完成上述基线初始化后，直接运行 `python3 tools/ace6/mac/ram/k90_board_kernel.py`（或显式加 `--standalone`）即可基于 `devices/ace6/xnu26/plq110-base.patch` 与 `devices/ace6/xnu26/k90-gpu/` 从零构建全部 44 个 Ace 6 目标文件并链接出 `mach.k90-board.bin`（可选 `--ath12k /path/to/ath12k.o` 链接 Wi-Fi 驱动，耗时约 20 秒）；维护者本地存在增量缓存时自动走 15 秒快速增量路径。普通体验用户无需源码编译，直接使用 Releases 预构建包即可。
+### 3.2 初始化 Mu-Silicium UEFI、原厂 DXE 与驻留 Loader
+
+从已解锁并 root 的 PLQ110 采集 `runtime.dtb` 与 `uefi.img`，一键克隆固定提交的 Mu-Silicium、构建 EDK2 BaseTools、提取 34 个原厂高通 DXE 驱动并编译驻留 `loader-candidate.efi`：
+
+```sh
+python3 tools/ace6/capture.py --firmware --out out/ace6/private
+python3 tools/ace6/mac/local/setup_mu.py
+python3 tools/ace6/mac/local/k90_loader_candidate.py
+```
+
+> **独立构建与增量构建**：完成上述初始化后，直接运行 `python3 tools/ace6/mac/ram/k90_board_kernel.py`（或显式加 `--standalone`）即可基于 `devices/ace6/xnu26/plq110-base.patch` 与 `devices/ace6/xnu26/k90-gpu/` 从零构建全部 44 个 Ace 6 目标文件并链接出 `mach.k90-board.bin`（可选 `--ath12k /path/to/ath12k.o` 链接 Wi-Fi 驱动，耗时约 20 秒）；`k90_mu_package.py` 直接读取仓库内的 `devices/ace6/mu/` 与 `out/ace6/mu/`，不再依赖历史构建缓存。普通体验用户无需源码编译，直接使用 Releases 预构建包即可。
 
 ## 4. 增量构建流水线
 
@@ -50,11 +64,13 @@ bash hackios-xnu-kernel/xnu26/apply.sh "$XNU26_SRC"
 
 ### 4.1 构建 `md1` 辅助卷
 
+首次构建需先运行 `python3 tools/ace6/mac/local/k90_ios_volumes.py` 生成基线卷，随后执行：
+
 ```sh
 python3 tools/ace6/mac/local/patch_md1_align.py
 ```
 
-输出新的 `out/ace6/mac-build/ios-volumes-align-*/ace6-ios-md1.apfs`（自动核对所有文件 SHA-256 与 Metal 配置）。
+输出新的 `out/ace6/mac-build/ios-volumes-align-*/ace6-ios-md1.apfs`（自动发现最新基线卷，也可通过 `--src-dir` / `--md0` 显式指定）。
 
 ### 4.2 构建 Ace 6 板级内核
 

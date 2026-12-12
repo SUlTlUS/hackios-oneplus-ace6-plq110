@@ -549,7 +549,7 @@ def main():
     study.BUILD.mkdir(parents=True, exist_ok=True)
     destination = Path(tempfile.mkdtemp(prefix='ace6-k90-loader-candidate-', dir=study.BUILD))
     hashes = prepare(destination)
-    clang, linker = study.BIN / 'clang', study.BIN / 'lld-link'
+    clang, linker = study.find_llvm_tools()
     commands = [
         [str(clang), '--target=aarch64-unknown-windows', '-ffreestanding', '-fno-builtin',
          '-fno-stack-protector', '-fshort-wchar', '-mgeneral-regs-only', '-O1', '-Wall', '-Wextra',

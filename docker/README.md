@@ -15,7 +15,7 @@ iOS 交叉工具链也在镜像里：theos、ld64（x86_64，经 OrbStack 的 Ro
 
 - UEFI：在 macOS 上通过 `tools/ace6/mac/local/k90_mu_package.py`（或在本容器内）构建 `plq110Pkg` Mu-Silicium UEFI，见[开发指南 §4.3](../docs/development.md#43-封装-mu-silicium-bootimg)。
 - Mesa：容器负责下载、解包和应用补丁；arm64e 构建树与主机编译步骤见 `hackios-xnu-userland/tools/mesa/`。
-- iOS 26.6.2 系统文件与用户态：在 macOS 上按[开发指南 §3](../docs/development.md#3-首次初始化-xnu-源码树)和[§4](../docs/development.md#4-增量构建流水线)准备。`ios26/fetch.sh` 使用 `hdiutil`，`userland/build.sh` 使用 Apple clang 与 Xcode 工具。
+- iOS 26.6.2 系统文件与用户态：在 macOS 上按[开发指南 §3](../docs/development.md#3-首次初始化源码树与-uefi-前置)和[§4](../docs/development.md#4-增量构建流水线)准备。`ios26/fetch.sh` 使用 `hdiutil`，`userland/build.sh` 使用 Apple clang 与 Xcode 工具。
 
 ## 2. 无窗口运行 QEMU
 

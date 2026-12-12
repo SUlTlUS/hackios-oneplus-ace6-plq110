@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Clone ios-volumes-cam1-jdhl3ibu: disable fskitd crash loop and add K90 v0.2.8 test tools (item 6)."""
+from __future__ import annotations
+import argparse
 import hashlib
 import json
 import os
@@ -463,11 +465,42 @@ def build_patched_media_dylib(work: Path) -> bytes:
     return out_dylib.read_bytes()
 
 
+def resolve_src_dir(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return explicit.expanduser().resolve()
+    legacy = ROOT / "out/ace6/mac-build/ios-volumes-cam1-jdhl3ibu"
+    if (legacy / "ace6-ios-md1.apfs").is_file():
+        return legacy
+    build_dir = ROOT / "out/ace6/mac-build"
+    candidates = sorted(
+        (
+            p for p in build_dir.glob("ios-volumes-*")
+            if not p.name.startswith("ios-volumes-align-") and (p / "ace6-ios-md1.apfs").is_file()
+        ),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if candidates:
+        return candidates[0]
+    raise SystemExit(
+        "missing base ios-volumes-* directory: run `python3 tools/ace6/mac/local/k90_ios_volumes.py` "
+        "first or pass --src-dir DIR"
+    )
+
+
 def main():
-    src_dir = ROOT / "out/ace6/mac-build/ios-volumes-cam1-jdhl3ibu"
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--src-dir", type=Path, default=None, help="Base ios-volumes-* dir (default: auto-detect)")
+    ap.add_argument("--md0", type=Path, default=None, help="Optional override path for ace6-ios-md0.apfs")
+    ap.add_argument("--k90-tar", type=Path, default=ROOT / "out/ace6/inputs/hackios-k90-v0.2.8.tar.gz",
+                    help="K90 release tarball providing test tools & weights.list")
+    args = ap.parse_args()
+
+    src_dir = resolve_src_dir(args.src_dir)
     src_man = json.loads((src_dir / "manifest.json").read_text())
     v = apfs_reader.Container(str(src_dir / "ace6-ios-md1.apfs")).volumes()[0]
 
+    (ROOT / "out/ace6/mac-build").mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="ios-volumes-align-", dir=ROOT / "out/ace6/mac-build"))
     work = Path(tempfile.mkdtemp(prefix="md1-extract-", dir=out))
     root_dst = work / "root"
@@ -528,24 +561,25 @@ def main():
 
     # Add K90 v0.2.8 test tools + weights.list + libannibale.dylib (item 6)
     added = []
-    with tarfile.open(ROOT / "out/ace6/inputs/hackios-k90-v0.2.8.tar.gz", "r:gz") as tf:
-        for bname in EXTRA_BINS:
-            raw = tf.extractfile(f"hackios-k90-v0.2.8/root/bin/{bname}").read()
-            dst_p = root_dst / "bin" / bname
-            dst_p.write_bytes(raw)
-            os.chmod(dst_p, 0o755)
-            files[f"/bin/{bname}"] = (hashlib.sha256(raw).hexdigest(), 0o755)
-            added.append(f"/bin/{bname}")
-        for rel_tar, rel_dst, mode in (
-            ("hackios-k90-v0.2.8/root/etc/weights.list", "/etc/weights.list", 0o644),
-            ("hackios-k90-v0.2.8/root/lib/libannibale.dylib", "/lib/libannibale.dylib", 0o755),
-        ):
-            raw = tf.extractfile(rel_tar).read()
-            dst_p = root_dst / rel_dst.lstrip("/")
-            dst_p.write_bytes(raw)
-            os.chmod(dst_p, mode)
-            files[rel_dst] = (hashlib.sha256(raw).hexdigest(), mode)
-            added.append(rel_dst)
+    if args.k90_tar.is_file():
+        with tarfile.open(args.k90_tar, "r:gz") as tf:
+            for bname in EXTRA_BINS:
+                raw = tf.extractfile(f"hackios-k90-v0.2.8/root/bin/{bname}").read()
+                dst_p = root_dst / "bin" / bname
+                dst_p.write_bytes(raw)
+                os.chmod(dst_p, 0o755)
+                files[f"/bin/{bname}"] = (hashlib.sha256(raw).hexdigest(), 0o755)
+                added.append(f"/bin/{bname}")
+            for rel_tar, rel_dst, mode in (
+                ("hackios-k90-v0.2.8/root/etc/weights.list", "/etc/weights.list", 0o644),
+                ("hackios-k90-v0.2.8/root/lib/libannibale.dylib", "/lib/libannibale.dylib", 0o755),
+            ):
+                raw = tf.extractfile(rel_tar).read()
+                dst_p = root_dst / rel_dst.lstrip("/")
+                dst_p.write_bytes(raw)
+                os.chmod(dst_p, mode)
+                files[rel_dst] = (hashlib.sha256(raw).hexdigest(), mode)
+                added.append(rel_dst)
 
     # Stage CMCaptureResources/V57 if pre-extracted locally (built via mkcameraresources.py)
     cmcap_src = ROOT / "out/ace6/inputs/cmcapture-v57-raw"
@@ -657,7 +691,7 @@ def main():
         files["/etc/inject.conf"] = (hashlib.sha256(inj_bytes).hexdigest(), 0o644)
         added.append("/etc/inject.conf(+camv57)")
 
-    bbfw_md0 = ROOT / "out/ace6/mac-build/ios-volumes-bbfw-lrh5y69c/ace6-ios-md0.apfs"
+    bbfw_md0 = args.md0.expanduser().resolve() if args.md0 else (ROOT / "out/ace6/mac-build/ios-volumes-bbfw-lrh5y69c/ace6-ios-md0.apfs")
     shutil.copy2(bbfw_md0 if bbfw_md0.is_file() else (src_dir / "ace6-ios-md0.apfs"), out / "ace6-ios-md0.apfs")
     md1_img = out / "ace6-ios-md1.apfs"
     md1_blocks = max(iv.MD1_BLOCKS, 4608)

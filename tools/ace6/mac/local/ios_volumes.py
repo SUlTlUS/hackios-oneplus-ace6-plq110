@@ -21,7 +21,8 @@ APFS_TIME = lv.APFS_TIME
 USERLAND = lv.USERLAND
 APFS_TOOLS = lv.APFS_TOOLS
 OS_DMG = lv.OS_DMG
-SEVEN = lv.ROOT / 'out/ace6/mac-tools/bin/7zz'
+_LOCAL_7ZZ = lv.ROOT / 'out/ace6/mac-tools/bin/7zz'
+SEVEN = _LOCAL_7ZZ if _LOCAL_7ZZ.is_file() else Path(shutil.which('7zz') or shutil.which('7z') or '7zz')
 K90_TAR = lv.K90_TAR
 K90_GPU_MARKERS = {
     'lib/libannibaleair.dylib': b'_rwa_texture_rotate',

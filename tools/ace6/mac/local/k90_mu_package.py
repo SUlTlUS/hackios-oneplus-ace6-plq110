@@ -138,8 +138,8 @@ BIN_ACE6 = MU / 'Binaries/ace6'
 MANIFEST_PATH = BIN_ACE6 / 'manifest.json'
 PLQ110_PKG = MU / 'Platforms/OnePlus/plq110Pkg'
 DODGE_PKG = MU / 'Platforms/OnePlus/dodgePkg'
-ACE6_CORE_PKG = MU / 'Platforms/PLQ110OsCore_oscosd84b9/ace6Pkg'
-HEADS_DIR = pkg.PAIR / 'source/devices/ace6'
+ACE6_CORE_PKG = ROOT / 'devices/ace6/mu'
+HEADS_DIR = ROOT / 'devices/ace6/mu'
 MU_FD_BASE = 0xA7100000
 MU_FD_SIZE = 0x300000
 MU_FD_BLOCKS = 0x300
@@ -1032,6 +1032,11 @@ def write_bytes(path: Path, data: bytes) -> None:
 
 
 def verify_stock_binaries() -> dict:
+    if not MANIFEST_PATH.is_file() and (ROOT / 'out/ace6/private/uefi.img').is_file():
+        import extract_stock_dxes
+        extract_stock_dxes.main()
+    require(MANIFEST_PATH.is_file(),
+            f'missing {MANIFEST_PATH}: run `python3 tools/ace6/mac/local/setup_mu.py` first')
     manifest = json.loads(read_bounded(MANIFEST_PATH, 4 << 20).decode())
     for drv in STOCK_QCOM_DRIVERS:
         require(drv in manifest['drivers'], f'missing stock driver in manifest: {drv}')
