@@ -1042,10 +1042,15 @@ def verify_stock_binaries() -> dict:
         require(drv in manifest['drivers'], f'missing stock driver in manifest: {drv}')
         inf_path = BIN_ACE6 / 'Drivers' / drv / f'{drv}.inf'
         require(inf_path.is_file(), f'missing stock INF: {inf_path}')
+        pe_path = BIN_ACE6 / 'Drivers' / drv / f'{drv}.efi'
+        require(pe_path.is_file() and hashlib.sha256(pe_path.read_bytes()).hexdigest() == manifest['drivers'][drv]['pe_sha256'],
+                f'stock driver differs from extraction manifest: {drv}')
     for raw_name in ('SecParti.cfg', 'uefipil.cfg'):
         require(raw_name in manifest['raw_files'], f'missing stock raw file in manifest: {raw_name}')
         raw_path = BIN_ACE6 / 'RawFiles' / raw_name
         require(raw_path.is_file(), f'missing stock raw file: {raw_path}')
+        require(hashlib.sha256(raw_path.read_bytes()).hexdigest() == manifest['raw_files'][raw_name]['sha256'],
+                f'stock raw file differs from extraction manifest: {raw_name}')
     return manifest
 
 

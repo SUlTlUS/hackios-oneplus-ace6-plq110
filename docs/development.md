@@ -14,6 +14,12 @@
 
 同时需要安装 `adb`、`fastboot` 与 Git。
 
+本指南需要 Python 3.10 或更新版本，以及支持 APFS 的 7-Zip 23 或更新版本。准备好 iPhone 17 的 iOS 26.6.2（23G90）解密镜像 `os.dmg`、`systemos.dmg`、`appos.dmg`，并使用 `ACE6_IPSW_DIR` 指向它们所在的目录。
+
+```sh
+export ACE6_IPSW_DIR="$PWD/out/ace6/inputs/ios26-23G90"
+```
+
 ## 2. 源码与目录分工
 
 - `devices/ace6/`：Ace 6 专属板级代码：
@@ -49,12 +55,27 @@ bash hackios-xnu-kernel/xnu26/apply.sh "$XNU26_SRC"
 
 ### 3.2 初始化 Mu-Silicium UEFI、原厂 DXE 与驻留 Loader
 
-从已解锁并 root 的 PLQ110 采集 `runtime.dtb` 与 `uefi.img`，一键克隆固定提交的 Mu-Silicium、构建 EDK2 BaseTools、提取 34 个原厂高通 DXE 驱动并编译驻留 `loader-candidate.efi`：
+从已解锁并 root 的 PLQ110 采集设备树、原厂 UEFI 和硬件固件，再生成本机固件输入。下面的文件均只保存在 `out/`，不得提交或分享。
 
 ```sh
-python3 tools/ace6/capture.py --firmware --out out/ace6/private
+python3 tools/release/assemble.py pull-fw -o out/ace6/device-fw
+python3 tools/ace6/mac/local/prepare_firmware.py --firmware out/ace6/device-fw
 python3 tools/ace6/mac/local/setup_mu.py
 python3 tools/ace6/mac/local/k90_loader_candidate.py
+```
+
+再下载固定版本的 K90 预构建用户态归档并验证摘要；它是当前辅助卷的输入，并非旧构建缓存。
+
+```sh
+mkdir -p out/ace6/inputs
+curl -fL -o out/ace6/inputs/hackios-k90-v0.2.8.tar.gz https://github.com/iola1999/hackios-redmi-k90-annibale/releases/download/v0.2.8/hackios-k90-v0.2.8.tar.gz
+printf '%s  %s\n' 6d2ff0a79496c416f20988cc7bc3f4724e2dfc869ff1c42d6b18ab03a0a26b9f out/ace6/inputs/hackios-k90-v0.2.8.tar.gz | shasum -a 256 -c
+```
+
+构建辅助卷和发布包时使用只读挂载直接读取 iOS 文件，不需要复制完整系统。`with-ios-mounts.sh` 会生成本地文件清单，并在命令结束后卸载镜像。
+
+```sh
+tools/release/with-ios-mounts.sh env RELEASE_VERSION=v0.1.0 bash tools/release/build-all.sh
 ```
 
 > **独立构建与增量构建**：完成上述初始化后，直接运行 `python3 tools/ace6/mac/ram/k90_board_kernel.py`（或显式加 `--standalone`）即可基于 `devices/ace6/xnu26/plq110-base.patch` 与 `devices/ace6/xnu26/k90-gpu/` 从零构建全部 44 个 Ace 6 目标文件并链接出 `mach.k90-board.bin`（可选 `--ath12k /path/to/ath12k.o` 链接 Wi-Fi 驱动，耗时约 20 秒）；`k90_mu_package.py` 直接读取仓库内的 `devices/ace6/mu/` 与 `out/ace6/mu/`，不再依赖历史构建缓存。普通体验用户无需源码编译，直接使用 Releases 预构建包即可。
@@ -65,13 +86,13 @@ python3 tools/ace6/mac/local/k90_loader_candidate.py
 
 ### 4.1 构建 `md1` 辅助卷
 
-首次构建需先运行 `python3 tools/ace6/mac/local/k90_ios_volumes.py` 生成基线卷，随后执行：
+首次构建需先运行 `python3 tools/ace6/mac/local/k90_ios_volumes.py` 生成基线卷，随后在只读挂载环境中执行：
 
 ```sh
-python3 tools/ace6/mac/local/patch_md1_align.py
+tools/release/with-ios-mounts.sh python3 tools/ace6/mac/local/patch_md1_align.py
 ```
 
-输出新的 `out/ace6/mac-build/ios-volumes-align-*/ace6-ios-md1.apfs` 与对应的 `root/`（自动发现最新基线卷，也可通过 `--src-dir` / `--md0` 显式指定）。`root/` 包含本机固件和 iOS 文件，仅用于本地构建，不得提交或直接分发。
+输出新的 `out/ace6/mac-build/ios-volumes-align-*/ace6-ios-md1.apfs` 与对应的 `root/`（自动发现最新基线卷，也可通过 `--src-dir` / `--md0` 显式指定）。`root/` 包含本机固件和 iOS 文件，仅用于本地构建，不得提交或直接分发。`tools/release/build-all.sh` 的完整流程会先构建新的基线卷。
 
 ### 4.2 构建 Ace 6 板级内核
 
@@ -158,7 +179,7 @@ PYTHONPATH=tools/ace6:tools/ace6/mac/local python3 -m unittest \
 完成内核、辅助卷与 Mu-Silicium UEFI 构建并验收后，可在 macOS 上调用 `tools/release/build-release.py` 生成面向 macOS 与 Linux 用户的 Release 包。发布包不得包含 Apple IPSW 或一加专有固件；脚本将原厂高通 DXE 和配置从 Mu 固件模板中移除，并记录供用户本机重建的配方。
 
 ```sh
-python3 tools/release/build-release.py v0.1.0 \
+tools/release/with-ios-mounts.sh python3 tools/release/build-release.py v0.1.0 \
   --mu-dir out/ace6/mac-build/ace6-k90-mu-<id> \
   --root-dir out/ace6/mac-build/ios-volumes-align-<id>/root \
   --ipsw-dir out/ace6/inputs/ios26-23G90 \
@@ -168,6 +189,6 @@ python3 tools/release/build-release.py v0.1.0 \
 
 产物为 `out/release/hackios-ace6-v0.1.0.tar.gz` 与同名 `.sha256`。打包前脚本会自动校验 `boot-shim.bin` 的纯 Python 修补往返一致性，并扫描禁止包含本机家目录路径或 SSH 密钥。用户解包后可按[体验说明](user-guide.md)在 macOS 或 Linux 上使用 `tools/release/assemble.py` 完成本机固件合成与刷机。
 
-打包需要 `os.dmg`、`systemos.dmg`、`appos.dmg`、对应的 iOS 提取目录和 `hackios-xnu-userland/ios26/rootfs.slt`。`--root-dir` 必须与 Mu 清单中的辅助卷来自同一次构建；脚本按该卷记录的块数、时间与文件名重新打包并校验字节一致，旧版未记录这些参数的卷需要重新构建。
+打包需要 `os.dmg`、`systemos.dmg`、`appos.dmg` 的只读挂载及系统文件清单，由 `with-ios-mounts.sh` 提供。`--root-dir` 必须与 Mu 清单中的辅助卷来自同一次构建；脚本按该卷记录的块数、时间与文件名重新打包并校验字节一致，旧版未记录这些参数的卷需要重新构建。
 
 构建时提供的原厂 `uefi.img` 必须与 Mu 构建所用的 DXE 一致。发布脚本检查每个 DXE、依赖表达式和原厂配置并验证重建；用户合成时也要提供包含相同文件的本机 UEFI 镜像，不匹配时会停止。相机传感器表与调校使用配方，由用户从手机读取模组和调校文件后在本机生成。

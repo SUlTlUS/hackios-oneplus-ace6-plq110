@@ -87,7 +87,8 @@ def _ensure_token(run_file):
 
 def _recipe(db, cc, rel, directory=None):
     orig = str(witness.SOURCE / rel)
-    rows = [r for r in db if r['file'] == orig and (directory is None or r['directory'] == str(directory))]
+    rows = [r for r in db if r['file'] == orig and
+            (directory is None or Path(r['directory']).resolve() == Path(directory).resolve())]
     req(len(rows) == 1, 'ambiguous compile recipe for ' + str(rel))
     args = list(rows[0]['arguments'])
     d = Path(rows[0]['directory'])

@@ -71,6 +71,19 @@ class BuildReleaseProvenanceTest(unittest.TestCase):
                 self.assertEqual((recipes[f"fw/{name}"]["module"], recipes[f"fw/{name}"]["role"]),
                                  (module, role))
 
+    def test_device_gpu_firmware_is_not_redistributed_as_licensed_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, upstream = base / 'root', base / 'userland'
+            (root / 'fw').mkdir(parents=True)
+            (upstream / 'firmware-gen8').mkdir(parents=True)
+            name = 'gen80000_aqe.fw'
+            (root / 'fw' / name).write_bytes(b'device firmware')
+            (upstream / 'firmware-gen8' / name).write_bytes(b'licensed firmware')
+            with mock.patch.object(BR, 'U', upstream), mock.patch.object(BR, 'ios_index', return_value={}):
+                recipes, _ = BR.split(root)
+            self.assertEqual(recipes[f'fw/{name}']['source'], 'gpu')
+
     def test_firmware_preflight_accepts_camera_and_rejects_unknown_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             fw = Path(tmp) / "fw"

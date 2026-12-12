@@ -15,8 +15,6 @@ import userspace_evidence as e
 import userspace_evidence_witness as witness
 from verify import MachO
 
-BASE = e.BUILD / 'k90-resident-kernel-7_9cjm43'
-PLQ = e.BUILD / 'launchd-kernel-tf71qzdc'
 SOURCE = Path('iokit/Kernel/GenericARMPE.cpp')
 
 
@@ -61,10 +59,6 @@ board_arg(const char *args, const char *wanted)
 
 def build(standalone=False, ath12k_obj=None):
     os.umask(0o077)
-    use_standalone = standalone or not ((BASE / 'mach.k90-plq110.bin').is_file() and (PLQ / 'src/iokit/Kernel/GenericARMPE.cpp').is_file())
-    if not use_standalone:
-        e.require(resident.digest(BASE / 'mach.k90-plq110.bin') ==
-                  'ea2c08b61df66a2c4a0f5dd54efd5cb8631861aa5ad1b7e5c29dcea92ea862cb', 'kernel baseline changed')
     e.BUILD.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix='k90-board-kernel-', dir=e.BUILD))
     (out / 'tmp').mkdir()
@@ -88,29 +82,14 @@ def build(standalone=False, ath12k_obj=None):
         db = json.loads(recipes['compile_commands.json'])
         cc = subprocess.check_output(['/usr/bin/xcrun', '--find', 'clang'], text=True).strip()
         orig, cwd, args = launchd._recipe(db, cc, SOURCE, witness.DB.parent / 'iokit/DEVELOPMENT')
-        if use_standalone:
-            lines, generic_arm_pe_src, anchors = standalone_base.build_base(out, db, cc, env, ath12k_obj=ath12k_obj)
-            staged = generic_arm_pe_src.read_text()
-        else:
-            anchors = {}
-            staged = (PLQ / 'src/iokit/Kernel/GenericARMPE.cpp').read_text()
-            raw_lines = (BASE / 'os.filelist').read_text().splitlines()
-            build_marker = '/out/ace6/mac-build/'
-            ksrc_marker = '/out/ace6/kernel-src/'
-            lines = []
-            for ln in raw_lines:
-                if build_marker in ln:
-                    lines.append(str(e.BUILD / ln.split(build_marker, 1)[1]))
-                elif ksrc_marker in ln and (e.ROOT / 'out/ace6/kernel-src').is_dir():
-                    lines.append(str(e.ROOT / 'out/ace6/kernel-src' / ln.split(ksrc_marker, 1)[1]))
-                else:
-                    lines.append(ln)
+        lines, generic_arm_pe_src, anchors = standalone_base.build_base(out, db, cc, env, ath12k_obj=ath12k_obj)
+        staged = generic_arm_pe_src.read_text()
         upstream = (witness.SOURCE / SOURCE).read_text()
         marker = 'extern "C" {\nvoid hv_wdt_pet_NOW(void);'
         e.require(staged.count(marker) == upstream.count(marker) == 1, 'haltRestart anchor changed')
         staged = staged[:staged.index(marker)] + upstream[upstream.index(marker):]
         (src / 'GenericARMPE.cpp').write_text(staged)
-        old = anchors.get('GenericARMPE.cpo', str(PLQ / 'GenericARMPE.cpo'))
+        old = anchors['GenericARMPE.cpo']
         e.require(lines.count(old) == 1, 'board object missing from kernel')
         lines[lines.index(old)] = str(out / 'GenericARMPE.cpo')
 
@@ -120,7 +99,7 @@ def build(standalone=False, ath12k_obj=None):
         mr_cmd[mr_cmd.index(mr_orig)] = str(witness.SOURCE / mr_rel)
         mr_cmd[mr_cmd.index('-o') + 1] = str(out / 'machine_routines.o')
         entry.ck.run_logged(mr_cmd, mr_cwd, env, out / 'machine_routines.o.log')
-        old_mr = anchors.get('machine_routines.o', str(e.BUILD / 'userspace-os-rftt6wj7/machine_routines.o'))
+        old_mr = anchors['machine_routines.o']
         e.require(lines.count(old_mr) == 1, 'legacy machine_routines object missing from kernel')
         lines[lines.index(old_mr)] = str(out / 'machine_routines.o')
 
@@ -133,9 +112,9 @@ def build(standalone=False, ath12k_obj=None):
         fb_cmd[fb_first_i:fb_first_i] = ['-I', str(out / 'src/bsd')]
         fb_cmd += ['-iquote', str((out / 'src' / fb_rel).parent),
                    '-iquote', str((witness.SOURCE / fb_rel).parent),
-                   '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                   '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(fb_cmd, fb_cwd, env, out / 'MiniIOMobileFramebuffer.cpo.log')
-        old_fb = anchors.get('MiniIOMobileFramebuffer.cpo', str(PLQ / 'MiniIOMobileFramebuffer.cpo'))
+        old_fb = anchors['MiniIOMobileFramebuffer.cpo']
         e.require(lines.count(old_fb) == 1, 'legacy MiniIOMobileFramebuffer object missing from kernel')
         lines[lines.index(old_fb)] = str(out / 'MiniIOMobileFramebuffer.cpo')
 
@@ -153,10 +132,10 @@ def build(standalone=False, ath12k_obj=None):
         pb_cmd[pb_cmd.index(ufs_orig)] = str(bsd_dir / 'plq_board.c')
         pb_cmd[pb_cmd.index('-o') + 1] = str(out / 'plq_board.o')
         pb_cmd += ['-Oz', '-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / resident.REL).parent),
-                   '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                   '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         pb_cmd += [f'-D{name}=plq_legacy_{name}' for name in resident.ALIAS]
         entry.ck.run_logged(pb_cmd, ufs_cwd, env, out / 'plq_board.o.log')
-        old_pb = anchors.get('plq_board.o', str(BASE / 'plq_board.o'))
+        old_pb = anchors['plq_board.o']
         e.require(lines.count(old_pb) == 1, 'legacy plq_board.o missing from kernel')
         lines[lines.index(old_pb)] = str(out / 'plq_board.o')
 
@@ -168,7 +147,7 @@ def build(standalone=False, ath12k_obj=None):
         bl_cmd[bl_cmd.index('-o') + 1] = str(out / 'MiniAppleARMBacklight.cpo')
         bl_cmd += ['-iquote', str((out / 'src' / bl_rel).parent),
                    '-iquote', str((witness.SOURCE / bl_rel).parent),
-                   '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                   '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(bl_cmd, bl_cwd, env, out / 'MiniAppleARMBacklight.cpo.log')
         old_bl = str(witness.DB.parent / 'iokit/DEVELOPMENT/MiniAppleARMBacklight.cpo')
         e.require(lines.count(old_bl) == 1, 'legacy MiniAppleARMBacklight object missing from kernel')
@@ -200,7 +179,7 @@ annibale_audio_cdev_init(void)
         aud_cmd[aud_cmd.index(aud_orig)] = str(bsd_dir / 'annibale_audio.c')
         aud_cmd[aud_cmd.index('-o') + 1] = str(out / 'annibale_audio.o')
         aud_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / aud_rel).parent),
-                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                    '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(aud_cmd, aud_cwd, env, out / 'annibale_audio.o.log')
         old_aud = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_audio.o')
         e.require(lines.count(old_aud) == 1, 'legacy annibale_audio.o missing from kernel')
@@ -288,7 +267,7 @@ annibale_audio_cdev_init(void)
         amp_cmd[amp_cmd.index(amp_orig)] = str(bsd_dir / 'annibale_audio_amp.c')
         amp_cmd[amp_cmd.index('-o') + 1] = str(out / 'annibale_audio_amp.o')
         amp_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / amp_rel).parent),
-                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                    '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(amp_cmd, amp_cwd, env, out / 'annibale_audio_amp.o.log')
         old_amp = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_audio_amp.o')
         e.require(lines.count(old_amp) == 1, 'legacy annibale_audio_amp.o missing from kernel')
@@ -307,7 +286,7 @@ annibale_audio_cdev_init(void)
         reach_cmd[reach_cmd.index(reach_orig)] = str(bsd_dir / 'annibale_audio_reach.c')
         reach_cmd[reach_cmd.index('-o') + 1] = str(out / 'annibale_audio_reach.o')
         reach_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / reach_rel).parent),
-                      '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                      '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(reach_cmd, reach_cwd, env, out / 'annibale_audio_reach.o.log')
         old_reach = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_audio_reach.o')
         e.require(lines.count(old_reach) == 1, 'legacy annibale_audio_reach.o missing from kernel')
@@ -623,7 +602,7 @@ mic_wcd939x_init(void)
         mic_cmd[mic_cmd.index(mic_orig)] = str(bsd_dir / 'annibale_mic.c')
         mic_cmd[mic_cmd.index('-o') + 1] = str(out / 'annibale_mic.o')
         mic_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / mic_rel).parent),
-                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                    '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(mic_cmd, mic_cwd, env, out / 'annibale_mic.o.log')
         old_mic = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_mic.o')
         e.require(lines.count(old_mic) == 1, 'legacy annibale_mic.o missing from kernel')
@@ -643,7 +622,7 @@ mic_wcd939x_init(void)
         hap_cmd[hap_cmd.index(hap_orig)] = str(bsd_dir / 'annibale_haptic.c')
         hap_cmd[hap_cmd.index('-o') + 1] = str(out / 'annibale_haptic.o')
         hap_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / hap_rel).parent),
-                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                    '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(hap_cmd, hap_cwd, env, out / 'annibale_haptic.o.log')
         old_hap = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_haptic.o')
         e.require(lines.count(old_hap) == 1, 'legacy annibale_haptic.o missing from kernel')
@@ -786,9 +765,9 @@ annibale_ufs_part_read(const char *part_name, uint64_t offset, void *buf, uint64
         ku_cmd[ku_cmd.index(ufs_orig)] = str(bsd_dir / 'k90_ufs.c')
         ku_cmd[ku_cmd.index('-o') + 1] = str(out / 'k90_ufs.o')
         ku_cmd += ['-Oz', '-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / resident.REL).parent),
-                   '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                   '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(ku_cmd, ufs_cwd, env, out / 'k90_ufs.o.log')
-        old_ku = anchors.get('annibale_ufs.o', str(BASE / 'k90_ufs.o'))
+        old_ku = anchors['annibale_ufs.o']
         e.require(lines.count(old_ku) == 1, 'legacy k90_ufs.o missing from kernel')
         lines[lines.index(old_ku)] = str(out / 'k90_ufs.o')
 
@@ -805,7 +784,7 @@ annibale_ufs_part_read(const char *part_name, uint64_t offset, void *buf, uint64
         adsp_cmd[adsp_cmd.index(adsp_orig)] = str(bsd_dir / 'annibale_adsp.c')
         adsp_cmd[adsp_cmd.index('-o') + 1] = str(out / 'annibale_adsp.o')
         adsp_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / adsp_rel).parent),
-                     '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                     '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(adsp_cmd, adsp_cwd, env, out / 'annibale_adsp.o.log')
         old_adsp = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_adsp.o')
         e.require(lines.count(old_adsp) == 1, 'legacy annibale_adsp.o missing from kernel')
@@ -2024,7 +2003,7 @@ uw_probe_id(uint16_t *out_id)
         cam_cmd[cam_cmd.index(cam_orig)] = str(bsd_dir / 'annibale_camera.c')
         cam_cmd[cam_cmd.index('-o') + 1] = str(out / 'annibale_camera.o')
         cam_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / cam_rel).parent),
-                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                    '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(cam_cmd, cam_cwd, env, out / 'annibale_camera.o.log')
         old_cam = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_camera.o')
         e.require(lines.count(old_cam) == 1, 'legacy annibale_camera.o missing from kernel')
@@ -2324,9 +2303,9 @@ uw_probe_id(uint16_t *out_id)
         bat_cmd[bat_cmd.index(bat_orig)] = str(bsd_dir / 'annibale_battery.c')
         bat_cmd[bat_cmd.index('-o') + 1] = str(out / 'annibale_battery.o')
         bat_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / bat_rel).parent),
-                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                    '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(bat_cmd, bat_cwd, env, out / 'annibale_battery.o.log')
-        old_bat = anchors.get('annibale_battery.o', str(PLQ / 'annibale_battery.o'))
+        old_bat = anchors['annibale_battery.o']
         e.require(lines.count(old_bat) == 1, 'legacy annibale_battery.o missing from kernel')
         lines[lines.index(old_bat)] = str(out / 'annibale_battery.o')
 
@@ -2362,7 +2341,7 @@ uw_probe_id(uint16_t *out_id)
         mod_cmd[mod_cmd.index(mod_orig)] = str(bsd_dir / 'annibale_modem.c')
         mod_cmd[mod_cmd.index('-o') + 1] = str(out / 'annibale_modem.o')
         mod_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / mod_rel).parent),
-                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                    '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(mod_cmd, mod_cwd, env, out / 'annibale_modem.o.log')
         old_mod = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_modem.o')
         e.require(lines.count(old_mod) == 1, 'legacy annibale_modem.o missing from kernel')
@@ -2383,7 +2362,7 @@ uw_probe_id(uint16_t *out_id)
         ipa_cmd[ipa_cmd.index(ipa_orig)] = str(bsd_dir / 'annibale_ipa.c')
         ipa_cmd[ipa_cmd.index('-o') + 1] = str(out / 'annibale_ipa.o')
         ipa_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / ipa_rel).parent),
-                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                    '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(ipa_cmd, ipa_cwd, env, out / 'annibale_ipa.o.log')
         old_ipa = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_ipa.o')
         e.require(lines.count(old_ipa) == 1, 'legacy annibale_ipa.o missing from kernel')
@@ -2718,7 +2697,7 @@ annibale_ois_set(bool on)
         sns_cmd[sns_cmd.index(sns_orig)] = str(bsd_dir / 'annibale_sensors.c')
         sns_cmd[sns_cmd.index('-o') + 1] = str(out / 'annibale_sensors.o')
         sns_cmd += ['-iquote', str(bsd_dir), '-iquote', str((witness.SOURCE / sns_rel).parent),
-                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                    '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(sns_cmd, sns_cwd, env, out / 'annibale_sensors.o.log')
         old_sns = str(witness.DB.parent / 'bsd/DEVELOPMENT/annibale_sensors.o')
         e.require(lines.count(old_sns) == 1, 'legacy annibale_sensors.o missing from kernel')
@@ -2828,7 +2807,7 @@ ace6_cam_v57_proc(void)
         mib_cmd[mib_cmd.index(mib_orig)] = str(mib_dir / 'kern_mib.c')
         mib_cmd[mib_cmd.index('-o') + 1] = str(out / 'kern_mib.o')
         mib_cmd += ['-iquote', str((witness.SOURCE / mib_rel).parent),
-                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                    '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(mib_cmd, mib_cwd, env, out / 'kern_mib.o.log')
         old_mib = str(witness.DB.parent / 'bsd/DEVELOPMENT/kern_mib.o')
         e.require(lines.count(old_mib) == 1, 'legacy kern_mib.o missing from kernel')
@@ -3030,7 +3009,7 @@ ace6_cam_v57_patch_dict(IORegistryEntry *entry, OSDictionary *dict)
         iouc_cmd[iouc_cmd.index(iouc_orig)] = str(src / 'IOUserClient.cpp')
         iouc_cmd[iouc_cmd.index('-o') + 1] = str(out / 'IOUserClient.cpo')
         iouc_cmd += ['-iquote', str((witness.SOURCE / iouc_rel).parent),
-                     '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                     '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(iouc_cmd, iouc_cwd, env, out / 'IOUserClient.cpo.log')
         old_iouc = str(witness.DB.parent / 'iokit/DEVELOPMENT/IOUserClient.cpo')
         e.require(lines.count(old_iouc) == 1, 'legacy IOUserClient.cpo missing from kernel')
@@ -3068,7 +3047,7 @@ ace6_cam_v57_patch_dict(IORegistryEntry *entry, OSDictionary *dict)
         vfs_cmd[vfs_cmd.index(vfs_orig)] = str(vfs_dir / 'vfs_lookup.c')
         vfs_cmd[vfs_cmd.index('-o') + 1] = str(out / 'vfs_lookup.o')
         vfs_cmd += ['-iquote', str((witness.SOURCE / vfs_rel).parent),
-                    '-fdebug-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
+                    '-ffile-prefix-map=' + str(out / 'src') + '=/PLQ110-K90']
         entry.ck.run_logged(vfs_cmd, vfs_cwd, env, out / 'vfs_lookup.o.log')
         old_vfs = str(witness.DB.parent / 'bsd/DEVELOPMENT/vfs_lookup.o')
         e.require(lines.count(old_vfs) == 1, 'legacy vfs_lookup.o missing from kernel')
@@ -3077,10 +3056,12 @@ ace6_cam_v57_patch_dict(IORegistryEntry *entry, OSDictionary *dict)
         (out / 'os.filelist').write_text('\n'.join(lines) + '\n')
         flags = shlex.split(recipes['.LDFLAGS'].decode().strip('\0\n'))
         libs = shlex.split(recipes[entry.ck.ARCHIVES].decode())
+        if any(Path(line).name == 'ath12k.o' for line in lines):
+            libs = [item for item in libs if Path(item).name != 'ath12k.o']
         link = flags[:-1] + ['-Wl,-reproducible', '-Wl,-oso_prefix,.', '-filelist', str(out / 'os.filelist')]
         link += [str(witness.DB.parent / n) for n in
                  ('lastkerneldataconst.o', 'lastkernelconstructor.o', 'nonlto.o', 'version.o')]
-        md1 = 0x908000000 if use_standalone else int(entry.geometry(MachO(BASE / 'mach.k90-plq110.bin'))['root'], 16)
+        md1 = 0x908000000
         for attempt in range(4):
             cmd = list(args)
             cmd[cmd.index(orig)] = str(src / 'GenericARMPE.cpp')

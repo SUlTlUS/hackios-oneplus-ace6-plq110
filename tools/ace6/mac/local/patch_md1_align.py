@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Clone ios-volumes-cam1-jdhl3ibu: disable fskitd crash loop and add K90 v0.2.8 test tools (item 6)."""
+"""Patch a base iOS helper volume with Ace 6 support and K90 test tools."""
 from __future__ import annotations
 import argparse
 import hashlib
@@ -468,9 +468,6 @@ def build_patched_media_dylib(work: Path) -> bytes:
 def resolve_src_dir(explicit: Path | None) -> Path:
     if explicit is not None:
         return explicit.expanduser().resolve()
-    legacy = ROOT / "out/ace6/mac-build/ios-volumes-cam1-jdhl3ibu"
-    if (legacy / "ace6-ios-md1.apfs").is_file():
-        return legacy
     build_dir = ROOT / "out/ace6/mac-build"
     candidates = sorted(
         (
@@ -581,8 +578,11 @@ def main():
                 files[rel_dst] = (hashlib.sha256(raw).hexdigest(), mode)
                 added.append(rel_dst)
 
-    # Stage CMCaptureResources/V57 if pre-extracted locally (built via mkcameraresources.py)
-    cmcap_src = ROOT / "out/ace6/inputs/cmcapture-v57-raw"
+    # Read the original V57 resources from the current IPSW extraction.
+    ios_root = Path(os.environ.get("ACE6_IOS_OS_ROOT", str(ROOT / "hackios-xnu-userland/ios26/rootfs")))
+    cmcap_src = ios_root / "System/Library/PrivateFrameworks/CMCapture.framework/V57"
+    if not cmcap_src.is_dir() or not any(cmcap_src.glob("*.plist")):
+        raise SystemExit("missing iOS V57 camera resources; extract the IPSW with ios26/fetch.sh")
     if cmcap_src.is_dir() and any(cmcap_src.glob("*.plist")):
         cmcap_dst = root_dst / "lib/CMCaptureResources/V57"
         subprocess.run([
@@ -610,6 +610,24 @@ def main():
                 d = p.read_bytes()
                 files[f"/lib/CMCaptureResources/V57/{p.name}"] = (hashlib.sha256(d).hexdigest(), 0o644)
         added.append("/lib/CMCaptureResources/V57")
+
+    cam_dir = ROOT / "out/ace6/inputs/plq110-cam-fw"
+    for name in ("camera-imx471-front-mode1.tab", "camera-imx906-back-mode10.tab",
+                 "camera-ov08d10-uw-mode2.tab", "camera-imx471.isp", "camera-imx906.isp", "camera-ov08d10.isp"):
+        if not (cam_dir / name).is_file():
+            raise SystemExit(f"missing camera input {name}; run tools/ace6/mac/local/prepare_firmware.py")
+
+    # Stage the front IMX471 profile without depending on an older camera volume.
+    front_tab_src = ROOT / "out/ace6/inputs/plq110-cam-fw/camera-imx471-front-mode1.tab"
+    if front_tab_src.is_file():
+        front_tab_bytes = front_tab_src.read_bytes()
+        front_tab_dst = root_dst / "fw/camera-ov20b-front-mode4.tab"
+        front_tab_dst.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(front_tab_dst.parent, 0o755)
+        front_tab_dst.write_bytes(front_tab_bytes)
+        os.chmod(front_tab_dst, 0o644)
+        files["/fw/camera-ov20b-front-mode4.tab"] = (hashlib.sha256(front_tab_bytes).hexdigest(), 0o644)
+        added.append("/fw/camera-ov20b-front-mode4.tab(imx471)")
 
     # Stage Ace 6 rear main IMX906 Mode 10 RWCTAB03 into /fw/camera-ovx8000-wide-mode24.tab
     back_tab_src = ROOT / "out/ace6/inputs/plq110-cam-fw/camera-imx906-back-mode10.tab"
@@ -691,8 +709,8 @@ def main():
         files["/etc/inject.conf"] = (hashlib.sha256(inj_bytes).hexdigest(), 0o644)
         added.append("/etc/inject.conf(+camv57)")
 
-    bbfw_md0 = args.md0.expanduser().resolve() if args.md0 else (ROOT / "out/ace6/mac-build/ios-volumes-bbfw-lrh5y69c/ace6-ios-md0.apfs")
-    shutil.copy2(bbfw_md0 if bbfw_md0.is_file() else (src_dir / "ace6-ios-md0.apfs"), out / "ace6-ios-md0.apfs")
+    md0_src = args.md0.expanduser().resolve() if args.md0 else src_dir / "ace6-ios-md0.apfs"
+    shutil.copy2(md0_src, out / "ace6-ios-md0.apfs")
     md1_img = out / "ace6-ios-md1.apfs"
     md1_blocks = max(iv.MD1_BLOCKS, 4608)
     mk_out = lv._run([

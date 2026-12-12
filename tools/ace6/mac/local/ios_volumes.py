@@ -15,7 +15,7 @@ import launchd_volumes as lv
 
 SIZE = lv.SIZE
 BLOCKS = lv.BLOCKS
-MD1_SIZE = 15 << 20
+MD1_SIZE = 18 << 20
 MD1_BLOCKS = MD1_SIZE // 4096
 APFS_TIME = lv.APFS_TIME
 USERLAND = lv.USERLAND
@@ -623,6 +623,7 @@ def _verify_metal_job_configs(img_path: Path):
 
 def build():
     os.umask(0o077)
+    lv.BUILD.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix='ios-volumes-', dir=lv.BUILD))
     work = out / 'work'
     work.mkdir(mode=0o700)
@@ -740,8 +741,8 @@ def build():
             dst_etp = md1_root / 'EventTimingProfiles' / f'{prefix}.{kind}'
             dst_etp.write_bytes(raw_etp)
             dst_etp.chmod(0o644)
-    sysos_paths = _dmg_file_paths(lv.ROOT / 'out/ace6/inputs/ios26-23G90/systemos.dmg')
-    appos_paths = _dmg_file_paths(lv.ROOT / 'out/ace6/inputs/ios26-23G90/appos.dmg')
+    sysos_paths = _dmg_file_paths(lv.IOS_DIR / 'systemos.dmg')
+    appos_paths = _dmg_file_paths(lv.IOS_DIR / 'appos.dmg')
 
     eager_count, rest_count = _build_full_jobs(v_os, sysos_paths, appos_paths, md1_root / 'LaunchDaemons')
 

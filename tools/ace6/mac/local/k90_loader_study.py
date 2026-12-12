@@ -16,20 +16,17 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[4]
 SOURCE = ROOT / 'hackios-xnu-kernel/xnuloader'
 BUILD = ROOT / 'out/ace6/mac-build'
-BIN = ROOT / 'out/ace6/mac-tools/llvm-mingw-20261202-ucrt-macos-universal/bin'
 
 
 def find_llvm_tools():
-    """Locate clang and lld-link (prefers local llvm-mingw, falls back to Homebrew/PATH)."""
-    if (BIN / 'clang').is_file() and (BIN / 'lld-link').is_file():
-        return BIN / 'clang', BIN / 'lld-link'
+    """Locate clang and lld-link using the selected PATH or Homebrew."""
     search_dirs = []
     if shutil.which('brew'):
         for formula in ('llvm', 'lld'):
             p = subprocess.run(['brew', '--prefix', formula], capture_output=True, text=True, check=False)
             if p.returncode == 0 and (Path(p.stdout.strip()) / 'bin').is_dir():
                 search_dirs.append(str(Path(p.stdout.strip()) / 'bin'))
-    path_str = os.pathsep.join([*search_dirs, os.environ.get('PATH', '')])
+    path_str = os.pathsep.join([os.environ.get('PATH', ''), *search_dirs])
     clang = shutil.which('clang', path=path_str)
     linker = shutil.which('lld-link', path=path_str)
     if not clang or not linker:

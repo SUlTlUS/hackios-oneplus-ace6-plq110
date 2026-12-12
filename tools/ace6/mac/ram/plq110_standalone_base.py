@@ -85,13 +85,9 @@ def find_ath12k(explicit: Path | None = None) -> Path | None:
         p = Path(env_p).expanduser().resolve()
         e.require(p.is_file(), f"missing ACE6_ATH12K_OBJ: {p}")
         return p
-    for cand in (
-        e.ROOT / "hackios-xnu-kernel/xnu-deps/build/ath12k/out/ath12k.o",
-        witness.SOURCE.parents[1] / "xnu-deps/build/ath12k/out/ath12k.o",
-        e.BUILD / "launchd-kernel-tf71qzdc/ath12k.o",
-    ):
-        if cand.is_file():
-            return cand
+    cand = e.ROOT / "hackios-xnu-kernel/xnu-deps/build/ath12k/out/ath12k.o"
+    if cand.is_file():
+        return cand
     return None
 
 
@@ -190,7 +186,7 @@ def build_base(out: Path, db: list[dict], cc: str, env: dict[str, str],
             "-iquote", str(entry.BOARD),
             "-iquote", str((witness.SOURCE / rel).parent),
             "-iquote", str(witness.SOURCE / "bsd/dev/adreno8"),
-            "-fdebug-prefix-map=" + str(base_src) + "=/PLQ110-BASE",
+            "-ffile-prefix-map=" + str(base_src) + "=/PLQ110-BASE",
             *extra,
         ]
         entry.ck.run_logged(cmd, cwd, env, base_dir / f"{obj_name}.log")

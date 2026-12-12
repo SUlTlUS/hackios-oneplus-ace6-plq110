@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -17,12 +20,14 @@ import host  # noqa: E402
 MU_URL = "https://github.com/Project-Silicium/Mu-Silicium.git"
 MU_COMMIT = "8471e47f5248ebbffc2e6196b683204163efe155"
 MU_DIR = ROOT / "out/ace6/mu"
-BASETOOLS_BIN = MU_DIR / "Mu_Basecore/BaseTools/BinWrappers/PosixLike/GenFv"
+BASETOOLS_BIN = MU_DIR / "Mu_Basecore/BaseTools/Source/C/bin/GenFv"
 
 
 def ensure_mu_repo(url: str, commit: str, update_submodules: bool = True) -> None:
     if (MU_DIR / ".git").exists():
         rev = subprocess.check_output(["git", "-C", str(MU_DIR), "rev-parse", "HEAD"], text=True).strip()
+        if rev != commit:
+            raise SystemExit(f"setup_mu: existing Mu checkout is {rev}, expected {commit}; use a clean build directory")
         print(f"setup_mu: existing Mu-Silicium checkout at {rev}")
     else:
         MU_DIR.parent.mkdir(parents=True, exist_ok=True)
@@ -31,11 +36,20 @@ def ensure_mu_repo(url: str, commit: str, update_submodules: bool = True) -> Non
         subprocess.run(["git", "-C", str(MU_DIR), "checkout", commit], check=True)
     if update_submodules:
         print("setup_mu: updating Mu-Silicium submodules")
-        subprocess.run(["git", "-C", str(MU_DIR), "submodule", "update", "--init", "--recursive"], check=True)
+        subprocess.run(["git", "-C", str(MU_DIR), "submodule", "update", "--init", "--depth", "1"], check=True)
+        core = MU_DIR / "Mu_Basecore"
+        required = (
+            "BaseTools/Source/C/BrotliCompress/brotli",
+            "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli",
+            "MdeModulePkg/Universal/RegularExpressionDxe/oniguruma",
+            "MdePkg/Library/BaseFdtLib/libfdt",
+            "MdePkg/Library/MipiSysTLib/mipisyst",
+        )
+        subprocess.run(["git", "-C", str(core), "submodule", "update", "--init", "--depth", "1", "--", *required], check=True)
 
 
 def ensure_basetools() -> None:
-    if BASETOOLS_BIN.is_file():
+    if BASETOOLS_BIN.is_file() and os.access(BASETOOLS_BIN, os.X_OK):
         print(f"setup_mu: EDK2 BaseTools ready ({BASETOOLS_BIN})")
         return
     print("setup_mu: building EDK2 BaseTools")
@@ -45,15 +59,18 @@ def ensure_basetools() -> None:
 def ensure_stock_dxes(uefi_img: Path) -> None:
     manifest = MU_DIR / "Binaries/ace6/manifest.json"
     if manifest.is_file():
+        if not uefi_img.is_file():
+            raise SystemExit(f"setup_mu: missing source UEFI image {uefi_img}")
+        metadata = json.loads(manifest.read_text())
+        if metadata.get('source_sha256') != hashlib.sha256(uefi_img.read_bytes()).hexdigest():
+            raise SystemExit("setup_mu: existing DXE inputs came from a different UEFI image; use a clean build directory")
         print(f"setup_mu: stock QCOM DXEs already extracted ({manifest})")
         return
     if not uefi_img.is_file():
-        print(
+        raise SystemExit(
             f"setup_mu: {uefi_img} not found; capture it from your PLQ110 first:\n"
-            f"  python3 tools/ace6/capture.py --firmware --out out/ace6/private",
-            file=sys.stderr,
+            f"  python3 tools/ace6/capture.py --firmware --out out/ace6/private"
         )
-        return
     print(f"setup_mu: extracting stock QCOM DXEs from {uefi_img}")
     extract_stock_dxes.UEFI_IMG = uefi_img
     extract_stock_dxes.main()

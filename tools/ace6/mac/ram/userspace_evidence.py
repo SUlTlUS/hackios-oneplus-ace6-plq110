@@ -35,12 +35,7 @@ def _find_kernel_src() -> Path:
     env = os.environ.get("ACE6_KERNEL_SRC")
     if env:
         return Path(env).expanduser()
-    rel = Path("out/ace6/kernel-src/xnu-src/xnu-12377.121.6")
-    for base in (ROOT, ROOT.parent / "ace6-work", ROOT.parent / "ace6-mac/ace6-work"):
-        cand = base / rel
-        if cand.is_dir():
-            return cand
-    return ROOT / rel
+    return ROOT / "out/ace6/kernel-src/xnu-src/xnu-12377.121.6"
 
 
 BUILD_SOURCE = _find_kernel_src() / APFS

@@ -82,6 +82,7 @@ python3 tools/release/assemble.py build \
   --modem fw/modem_a.img.gz \
   --bluetooth fw/bluetooth_a.img.gz \
   --zap fw/gen80000_zap.mbn \
+  --gpu fw/gpu \
   --iris fw/vpu35_4v.mbn \
   --camera fw/camera \
   --wifi-mac-file fw/wifi-mac.txt \

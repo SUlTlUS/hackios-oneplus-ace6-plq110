@@ -21,9 +21,10 @@ MINI = USERLAND / 'userland/libmini'
 BOOT = USERLAND / 'userland/src/boot'
 VAR_SKEL_EXTRA = USERLAND / 'userland/var.skel.extra'
 
-STAGE0_APFS = BUILD / 'stage0-mac/ace6-stage0.apfs'
-OS_DMG = ROOT / 'out/ace6/inputs/ios26-23G90/os.dmg'
+IOS_DIR = Path(os.environ.get('ACE6_IPSW_DIR', str(ROOT / 'out/ace6/inputs/ios26-23G90'))).expanduser()
+OS_DMG = IOS_DIR / 'os.dmg'
 K90_TAR = ROOT / 'out/ace6/inputs/hackios-k90-v0.2.8.tar.gz'
+K90_TAR_SHA256 = '6d2ff0a79496c416f20988cc7bc3f4724e2dfc869ff1c42d6b18ab03a0a26b9f'
 
 SIZE = 4194304
 BLOCKS = 1024
@@ -53,12 +54,21 @@ def _xcrun(tool):
 def _extract_stage0():
     sys.path.insert(0, str(APFS_TOOLS))
     import apfs_reader
-    c = apfs_reader.Container(str(STAGE0_APFS))
-    v = c.volumes()[0]
-    ino, _ = v.lookup('/sbin/launchd')
-    st = v.inode(ino)
-    data = v.read_stream(ino, st.size)
-    _need(len(data) == 34912, f'unexpected stage0 size {len(data)}')
+    _need(K90_TAR.is_file() and _sha(K90_TAR.read_bytes()) == K90_TAR_SHA256,
+          'missing or incorrect K90 v0.2.8 release archive; see docs/development.md')
+    with tempfile.TemporaryDirectory(prefix='ace6-stage0-') as tmp:
+        image = Path(tmp) / 'flashboot.apfs'
+        with tarfile.open(K90_TAR, 'r:gz') as archive:
+            member = archive.getmember('hackios-k90-v0.2.8/payload/flashboot.apfs')
+            _need(member.isfile() and member.size == SIZE, 'unexpected K90 flashboot image')
+            with archive.extractfile(member) as stream:
+                image.write_bytes(stream.read(SIZE + 1))
+        v = apfs_reader.Container(str(image)).volumes()[0]
+        ino, _ = v.lookup('/sbin/launchd')
+        st = v.inode(ino)
+        data = st.contents()
+    _need(len(data) == 34912 and _sha(data) == 'bb3b04389e487dce789078fa4752a8321fdef99cfef9c3d75d0965e4e2b66c0d',
+          'unexpected K90 stage0 executable')
     return data
 
 
@@ -183,14 +193,20 @@ def _compile_step2_init(work, *, allow_apfs_var=False):
     shutil.copy2(BOOT / 'init_mount.inc', src_dir / 'init_mount.inc')
     shutil.copy2(BOOT / 'init_weights.inc', src_dir / 'init_weights.inc')
 
+    inc = (src_dir / 'init_mount.inc').read_text()
     if not allow_apfs_var:
         # 1) Force var_is_apfs() -> 0 so Step 2 always mounts ramfs on /private/var (RO UFS).
-        inc = (src_dir / 'init_mount.inc').read_text()
         old_var = 'if (sysctlbyname("kern.annibale.darwin_var_bytes", &var_bytes, &len, NULL, 0) != 0 || var_bytes == 0) {\n\t\treturn boot_arg("root_apfs") != NULL ? -1 : 0;\n\t}'
         _need(inc.count(old_var) == 1, 'unexpected var_is_apfs() anchor in init_mount.inc')
         inc = inc.replace(old_var, 'return 0;', 1)
-        # 2) Skip listing /flash/System entries or keep check quiet — init_mount.inc already prints cleanly.
-        (src_dir / 'init_mount.inc').write_text(inc)
+    else:
+        marker = '\t/* the directories of the data volume, as listed in the template that ships with iOS (ios26/full-system.py) */'
+        permission = ('\tif (kind > 0 && (chown("/private/var", 0, 0) != 0 || chmod("/private/var", 0755) != 0)) {\n'
+                      '\t\tprintf("  cannot set APFS Data root permissions: %s\\n", strerror(errno));\n'
+                      '\t\treturn 0;\n\t}\n\n')
+        _need(inc.count(marker) == 1, 'unexpected Data root anchor in init_mount.inc')
+        inc = inc.replace(marker, permission + marker, 1)
+    (src_dir / 'init_mount.inc').write_text(inc)
 
     # 3) Make CMCapture V57 bindfs optional (skip when /lib/CMCaptureResources/V57 is not in md1).
     main_c = (src_dir / 'init.c').read_text()

@@ -48,7 +48,12 @@ import localfiles  # noqa: E402
 from localfiles import file_sha256 as digest  # noqa: E402
 
 IOS = U / "ios26"
-IOS_VOLUMES = {"os": IOS / "rootfs", "systemos": IOS / "cryptex", "appos": IOS / "cryptex-app"}
+IOS_VOLUMES = {
+    "os": Path(os.environ.get("ACE6_IOS_OS_ROOT", str(IOS / "rootfs"))),
+    "systemos": Path(os.environ.get("ACE6_IOS_SYSTEMOS_ROOT", str(IOS / "cryptex"))),
+    "appos": Path(os.environ.get("ACE6_IOS_APPOS_ROOT", str(IOS / "cryptex-app"))),
+}
+ROOTFS_SLT = Path(os.environ.get("ACE6_IOS_ROOTFS_SLT", str(IOS / "rootfs.slt")))
 
 IPSW_SOURCE = {
     "url": (
@@ -105,6 +110,7 @@ RELEASE_FIRMWARE = {
     "NOTICE.qcom.txt",
     "com.apple.InterfaceNamer.control.plist",
 }
+REDISTRIBUTABLE_GPU = {'gen80000_aqe.fw', 'gen80000_gmu.bin', 'gen80000_sqe.fw'}
 
 BUNDLED_TOOLS = [
     "tools/release/assemble.py",
@@ -135,6 +141,8 @@ BUNDLED_TOOLS = [
     "hackios-xnu-userland/ios26/full-system.py",
 ]
 
+ANDROID_TOOLS = ('f2fs-resize', 'blkpg-tool')
+
 LICENSES = {
     "hackios-oneplus-ace6-plq110.LICENSE": REPO / "LICENSE",
     "hackios-xnu-kernel.LICENSE": K / "LICENSE",
@@ -152,12 +160,14 @@ THIRD_PARTY_PROVENANCE = {
     "qualcomm-gpu-firmware": {
         "files": ["gen80000_aqe.fw", "gen80000_gmu.bin", "gen80000_sqe.fw"],
         "origin": "Qualcomm Adreno 8xx firmware redistribution (firmware-gen8/)",
+        "description": "Only byte-for-byte matches to the licensed repository firmware are redistributed.",
         "license_file": "LICENSES/qualcomm-gpu-firmware.LICENSE.txt",
         "notice_file": "LICENSES/qualcomm-gpu-firmware.NOTICE.txt",
     },
     "vendor-firmware-local-extract": {
         "files": sorted(VENDOR_FIRMWARE),
         "origin": "Extracted locally from the user's own PLQ110 device by assemble.py (not redistributed)",
+        "additional_files": sorted(REDISTRIBUTABLE_GPU),
         "license": "Device vendor proprietary (not redistributed)",
     },
     "qualcomm-uefi-dxe-local-extract": {
@@ -264,6 +274,11 @@ def split(root: Path):
     for rel, path in files.items():
         data = path.read_bytes()
         name = path.name
+        if rel.startswith('fw/') and name in REDISTRIBUTABLE_GPU:
+            reference = U / 'firmware-gen8' / name
+            if not reference.is_file() or data != reference.read_bytes():
+                recipes[rel] = {'kind': 'firmware', 'name': name, 'source': 'gpu'}
+                continue
         if rel.startswith("fw/") and name not in RELEASE_FIRMWARE:
             source = firmware_source(name)
             if source is None:
@@ -377,9 +392,13 @@ def main() -> None:
     md0_path = vols_dir / "ace6-ios-md0.apfs"
     md1_path = vols_dir / "ace6-ios-md1.apfs"
 
-    for p in (fd_path, ram_path, carrier_path, kernel_path, md0_path, md1_path, args.root_dir, IOS / "rootfs.slt", args.uefi_img):
+    for p in (fd_path, ram_path, carrier_path, kernel_path, md0_path, md1_path, args.root_dir, ROOTFS_SLT, args.uefi_img):
         if not p.exists():
             raise SystemExit(f"{p}: missing required build artifact")
+    for name in ANDROID_TOOLS:
+        path = K / 'tools/android' / name
+        if not path.is_file():
+            raise SystemExit(f"{path}: missing; run tools/release/build-all.sh android")
     check_firmware_recipes(args.root_dir)
     for name in ("os", "systemos", "appos"):
         if not (args.ipsw_dir / f"{name}.dmg").is_file() or not IOS_VOLUMES[name].is_dir():
@@ -400,7 +419,7 @@ def main() -> None:
 
     system = plistlib.loads((IOS_VOLUMES["os"] / "System/Library/CoreServices/SystemVersion.plist").read_bytes())
     recipes, review = split(args.root_dir)
-    skeleton_text = run([sys.executable, IOS / "full-system.py", "skeleton", IOS / "rootfs.slt"],
+    skeleton_text = run([sys.executable, IOS / "full-system.py", "skeleton", ROOTFS_SLT],
                         capture_output=True, text=True).stdout
     fill_edits(args.root_dir, recipes, skeleton_text)
     entries = localfiles.tree(args.root_dir)
@@ -432,6 +451,12 @@ def main() -> None:
         dst = bundle / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / rel, dst)
+
+    android_dir = bundle / 'hackios-xnu-kernel/tools/android'
+    android_dir.mkdir(parents=True, exist_ok=True)
+    for name in ANDROID_TOOLS:
+        shutil.copyfile(K / 'tools/android' / name, android_dir / name)
+        (android_dir / name).chmod(0o755)
 
     (bundle / "LICENSES").mkdir()
     for name, path in LICENSES.items():

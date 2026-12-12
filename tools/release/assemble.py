@@ -189,6 +189,12 @@ def firmware(args, recipes, work: Path) -> dict[str, bytes]:
         src = r["source"]
         if src == "zap":
             files[r["name"]] = args.zap.read_bytes()
+        elif src == "gpu":
+            gpu_dir = getattr(args, 'gpu', None)
+            path = (gpu_dir or Path()) / r['name']
+            if gpu_dir is None or not path.is_file():
+                raise SystemExit(f"this release requires --gpu DIR with the phone's {r['name']}")
+            files[r['name']] = path.read_bytes()
         elif src == "iris":
             if args.iris is None:
                 raise SystemExit("this release requires --iris FILE (the phone's vpu35_4v.mbn)")
@@ -391,6 +397,17 @@ def pull_firmware(serial: str | None, output: Path) -> None:
     ):
         say(f"pulling {remote}")
         run(["adb", "-s", dev, "pull", remote, local], stdout=subprocess.DEVNULL)
+
+    gpu_dir = output / 'gpu'
+    gpu_dir.mkdir(parents=True, exist_ok=True)
+    for name in ('gen80000_aqe.fw', 'gen80000_gmu.bin', 'gen80000_sqe.fw'):
+        res = subprocess.run(["adb", "-s", dev, "shell",
+                              f"find /odm/firmware /vendor/firmware -name {name} 2>/dev/null"],
+                             capture_output=True, text=True, check=False)
+        candidates = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        if not candidates:
+            raise SystemExit(f"cannot locate {name} on this phone")
+        run(["adb", "-s", dev, "pull", candidates[0], gpu_dir / name], stdout=subprocess.DEVNULL)
 
     res = subprocess.run(
         ["adb", "-s", dev, "shell", "find /odm/firmware /vendor/firmware -name vpu35_4v.mbn 2>/dev/null"],
@@ -652,6 +669,7 @@ def main() -> None:
     p.add_argument("--modem", type=Path, required=True, help="this phone's modem_a image (.img or .img.gz)")
     p.add_argument("--bluetooth", type=Path, required=True, help="this phone's bluetooth_a image (.img or .img.gz)")
     p.add_argument("--zap", type=Path, required=True, help="this phone's /odm/firmware/gen80000_zap.mbn")
+    p.add_argument("--gpu", type=Path, help="directory with this phone's gen80000 GPU firmware")
     p.add_argument("--iris", type=Path, help="this phone's signed vpu35_4v.mbn")
     p.add_argument("--camera", type=Path, help="directory containing ktmFront.bin and ktmMain.bin")
     p.add_argument("--display", default="1320x2868", choices=tuple(DISPLAY_PROFILES),
