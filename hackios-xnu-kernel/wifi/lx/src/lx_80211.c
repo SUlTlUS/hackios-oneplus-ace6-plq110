@@ -98,12 +98,11 @@ linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 	char bands[96] = "";
 
 	/*
-	 * ath12k takes the radio's address from the firmware's ready event, and when the WCN7850's
-	 * firmware on this phone has none, falls back to the kernel's wifi_mac.
+	 * ath12k takes the radio's address from the firmware's ready event. Some WCN7850 builds
+	 * report a zero or placeholder address (e.g. 00:03:7f:12:34:56); when the kernel was
+	 * given wifi_mac, override perm_addr so the VDEV, en0, and device tree stay in sync.
 	 */
-	if (is_zero_ether_addr(hw->wiphy->perm_addr)) {
-		(void)lx_os_radio_address(hw->wiphy->perm_addr);
-	}
+	(void)lx_os_radio_address(hw->wiphy->perm_addr);
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
 		if (hw->wiphy->bands[band] != NULL) {
 			snprintf(bands + strlen(bands), sizeof(bands) - strlen(bands), " %d in band %u,", hw->wiphy->bands[band]->n_channels,
