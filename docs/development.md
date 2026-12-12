@@ -116,9 +116,9 @@ PYTHONPATH=tools/ace6:tools/ace6/mac/local python3 -m unittest \
   tools/ace6/test_gpt_inspect.py
 ```
 
-## 6. 生成跨平台 Release 包
+## 6. 生成 Release 包
 
-完成内核、辅助卷与 Mu-Silicium UEFI 构建并验收后，可在 macOS 上调用 `tools/release/build-release.py` 生成面向 Windows、macOS 与 Linux 用户的通用 Release 包（自动剔除所有 Apple IPSW 与一加专有固件，仅保留开源代码、预编译 `SILICIUM_UEFI.fd`、`boot-shim.bin`、`kernel.bin`、`flashboot.apfs` 及配方文件 `local-files.plist`）：
+完成内核、辅助卷与 Mu-Silicium UEFI 构建并验收后，可在 macOS 上调用 `tools/release/build-release.py` 生成面向 macOS 与 Linux 用户的 Release 包（自动剔除所有 Apple IPSW 与一加专有固件，仅保留开源代码、预编译 `SILICIUM_UEFI.fd`、`boot-shim.bin`、`kernel.bin`、`flashboot.apfs` 及配方文件 `local-files.plist`）：
 
 ```sh
 python3 tools/release/build-release.py v0.1.0 \
@@ -128,4 +128,4 @@ python3 tools/release/build-release.py v0.1.0 \
   -o out/release
 ```
 
-产物为 `out/release/hackios-ace6-v0.1.0.tar.gz` 与同名 `.sha256`。打包前脚本会自动校验 `boot-shim.bin` 的纯 Python 修补往返一致性，并扫描禁止包含本机家目录路径或 SSH 密钥。用户解包后可按[体验说明](user-guide.md)在 Windows / macOS / Linux 上使用 `tools/release/assemble.py` 完成本机固件合成与刷机。
+产物为 `out/release/hackios-ace6-v0.1.0.tar.gz` 与同名 `.sha256`。打包前脚本会自动校验 `boot-shim.bin` 的纯 Python 修补往返一致性，并扫描禁止包含本机家目录路径或 SSH 密钥。用户解包后可按[体验说明](user-guide.md)在 macOS 或 Linux 上使用 `tools/release/assemble.py` 完成本机固件合成与刷机。

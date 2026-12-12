@@ -45,4 +45,4 @@ HackiOS（XNU 12377 + 未修改的 iOS 26.6.2 用户态）移植到 **一加 Ace
 
 - **优先对齐 K90 已实证能力**：在补齐 K90 上游已实证功能（原生相机预览、后主摄 IMX906 出图、WCD939x 麦克风录音）之前，不引入上游尚未闭环的实验性改动（例如自动亮度）。
 - **坚持底层契约对齐**：遇到驱动或框架异常时，优先通过设备树（`runtime.dtb`）、传感器固件表、内核日志与活机符号探针定位苹果原生框架或高通硬件的真实契约，在内核驱动、板级配置或最小注入层解决根因，避免表象掩盖。
-- **保持整机 `V54AP` 身份一致**：整机设备树保持 `V54AP`（iPhone 17 Pro Max / `1320×2868` `fb_dpu_scale=1`），相机资源复用 `23G90.V57OS` 的 `CMCaptureResources/V57` 并由 `libannibale-camv57.dylib` 做定向映射。
+- **保持整机 `V54AP` 身份一致**：整机设备树保持 `V54AP`（iPhone 17 Pro Max / `1320×2868` `fb_rows=0`），相机资源复用 `23G90.V57OS` 的 `CMCaptureResources/V57` 并由 `libannibale-camv57.dylib` 做定向映射。

@@ -4,29 +4,18 @@
 
 ## 1. 备份
 
-需要 Android 已获取 root（Magisk / KernelSU）。在电脑上逐个拉取关键分区并记录 SHA-256：
+需要 Android 已获取 root（Magisk / KernelSU）。推荐直接使用项目脚本完成备份（通过 `adb exec-out` 拉取并自动生成 `manifest.json` 与 `SHA256SUMS`）：
 
 ```sh
-BACKUP_DIR=ace6-backup
-mkdir -p "$BACKUP_DIR"
+# 备份必选分区（boot_a/b、vbmeta_a/b、init_boot_a/b、vendor_boot_a/b、dtbo_a/b 及 LUN 0/4 GPT 头）
+python3 tools/release/assemble.py backup -o ace6-backup
 
-for part in boot_a boot_b vbmeta_a vbmeta_b init_boot_a init_boot_b vendor_boot_a vendor_boot_b dtbo_a dtbo_b; do
-  adb -s "$ANDROID_SERIAL" shell su -c "dd if=/dev/block/by-name/$part bs=4096 2>/dev/null" > "$BACKUP_DIR/$part.img"
-done
-
-# 备份 UFS LUN 0 与 LUN 4 的 GPT 头尾
-adb -s "$ANDROID_SERIAL" shell su -c "dd if=/dev/block/sda bs=4096 count=34 2>/dev/null" > "$BACKUP_DIR/lun0-gpt-head.bin"
-adb -s "$ANDROID_SERIAL" shell su -c "dd if=/dev/block/sde bs=4096 count=34 2>/dev/null" > "$BACKUP_DIR/lun4-gpt-head.bin"
-
-# 建议同时备份基带与校准分区（压缩保存）
-for part in modem_a bluetooth_a modemst1 modemst2 fsg persist; do
-  adb -s "$ANDROID_SERIAL" shell su -c "dd if=/dev/block/by-name/$part bs=4096 2>/dev/null" | gzip -1 > "$BACKUP_DIR/$part.img.gz"
-done
-
-shasum -a 256 "$BACKUP_DIR"/* > "$BACKUP_DIR/SHA256SUMS"
+# 如需同时备份基带与校准分区（modem_a、bluetooth_a、modemst1、modemst2、fsg、persist，gzip 压缩）
+python3 tools/release/assemble.py backup --full -o ace6-backup
 ```
 
-- `k90_flash_slot_b.py` 刷机脚本在执行 `preflight` 和 `flash-activate` 前会自动校验回滚备份目录中的 `boot_a.img`、`boot_b.img`、`vbmeta_b.img`、`lun0-gpt-head.bin`、`lun4-gpt-head.bin` 与 `lun4-gpt-tail.bin`。
+- 也可手动使用 `adb -s "$ANDROID_SERIAL" exec-out su -c "dd if=/dev/block/by-name/<part> bs=4096 2>/dev/null" > ace6-backup/<part>.img` 逐个拉取。
+- `k90_flash_slot_b.py` 刷机脚本在执行 `preflight` 和 `flash-activate` 前会自动校验回滚备份目录中的 `boot_a.img`、`boot_b.img`、`vbmeta_b.img`、`lun0-gpt-head.bin` 与 `lun4-gpt-head.bin`。
 
 ## 2. 恢复与回滚
 

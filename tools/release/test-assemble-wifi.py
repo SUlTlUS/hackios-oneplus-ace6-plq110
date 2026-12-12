@@ -62,9 +62,13 @@ class AssembleWifiTest(unittest.TestCase):
         )
         cmd = assemble.cmdline_for_device("1320x2868", self.example)
         self.assertIn(f"wifi_mac={self.example}", cmd)
-        self.assertIn("fb_dpu_scale=1", cmd)
+        self.assertIn("fb_rows=0", cmd)
+        self.assertNotIn("fb_dpu_scale=1", cmd)
+        self.assertNotIn("fb_queue=2", cmd)
         cmd_native = assemble.cmdline_for_device("1272x2800", None)
         self.assertNotIn("wifi_mac=", cmd_native)
+        self.assertIn("fbwidth=1272 fbheight=2800", cmd_native)
+        self.assertIn("fb_rows=0", cmd_native)
         self.assertNotIn("fb_dpu_scale=1", cmd_native)
 
     def test_build_seals_ace6_boot_image_cross_platform(self):

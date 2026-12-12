@@ -35,7 +35,7 @@ DISPLAY_PROFILES = {
 CMD = ('rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 cpus=7 bootcpu=7 '
        'small_cores_after=0 ufs=2 ufs_native=1 ufs_write=1 adreno8=23 adreno8_pause=0 adreno8_fine=0 '
        'adreno8_watch=0 adreno8_keep=1 adreno8_return=0 adreno8_speed=14 adreno8_secure_preflight=4 adreno8_inflight=8 '
-       'gpu_coherent=1 gpu_log=0 metal=1 cpufreq=1 battery=1 outbox_mb=4 fb_dcs=4 fb_flip=2 fb_dpu_scale=1 fb_queue=2 fb_beat=0 '
+       'gpu_coherent=1 gpu_log=0 metal=1 cpufreq=1 battery=1 outbox_mb=4 fb_dcs=4 fb_flip=2 fb_rows=0 fb_beat=0 '
        'fb_threads=2 fb_hz=120 fb_ca_hz=120 dl_max=1 fbwidth=1320 fbheight=2868 fbpitch=460 '
        'touchscreen=1 touch_lat=0 ace6_buttons=1 lowdma=0xa8000000 lowdma_mb=128 pcie=10 '
        'pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 pcie_aop_pdc=1 '

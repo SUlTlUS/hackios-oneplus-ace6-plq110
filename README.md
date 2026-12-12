@@ -12,7 +12,7 @@
 |---|---|
 | 桌面与系统应用 | 简体中文锁屏、主屏、控制中心、通知中心、设置、Safari、照片、备忘录、提醒事项与原生「相机」可用；整机身份为 `V54AP`（iPhone 17 Pro Max），已禁用 `fskitd` 崩溃循环 |
 | 双系统与数据 | B 槽驻留 Mu-Silicium UEFI + 原厂高通 USB 栈与 K90 `xnuloader` 开机菜单，支持免电脑选择 iOS 或 Android；独立 UFS `darwin` 系统盘、`darwin_var` 可写数据盘与 `darwin_nvram` 持久化 NVRAM，支持 LUN 0 / LUN 4 只读 GPT 发现（用于 RTC 同步与 ADSP 固件加载）；支持 256 GB / 512 GB / 1 TB 全容量版本 |
-| 图形与显示 | Metal 经 Mesa freedreno 在 Adreno 830 上硬件渲染（`1320×2868` 逻辑分辨率 `fb_dpu_scale=1`、`120 Hz`），已全量对齐 K90 GPU / Display / Metal / AIR 驱动，实测闲置降频至 `160 MHz` 零错误 |
+| 图形与显示 | Metal 经 Mesa freedreno 在 Adreno 830 上硬件渲染（`1320×2868` 逻辑分辨率、`fb_flip=2 fb_rows=0`、`120 Hz` 对齐 K90 整屏缩放），已全量对齐 K90 GPU / Display / Metal / AIR 驱动，实测闲置降频至 `160 MHz` 零错误 |
 | 亮度与手电筒 | 系统亮度滑块、跨重启亮度恢复与硬件手电筒（`/dev/annibale-torch`）可用；自动亮度与 K90 上游一致，暂不列入对齐目标 |
 | 触摸与按键 | Synaptics S3910 触控（GENI SPI）、电源键与音量键均已适配可用 |
 | 声音与触觉 | 双 TFA9865 智能功放（`qupv3_hub_i2c4` GPIO 72/73，`0x34`/`0x35`，RST GPIO 164/2，加载 Ace 6 `/odm/firmware/tfa98xx.cnt` 调参且 0 dB 增益防削波）扬声器出声可用；PMIH010X HV-Haptics（`lra-period-us=5882`、`vmax-mv=1250`）触觉反馈可用；内置麦克风录音（WCD939x SoundWire）待适配 |
@@ -27,22 +27,22 @@
 
 ## 2. 体验
 
-在具备已解锁 bootloader 和 root 的一加 Ace 6（PLQ110）上，可按[体验说明](docs/user-guide.md)在 **Windows、macOS 或 Linux** 上使用 `tools/release/assemble.py` 合成你这台手机专属的引导镜像并完成 `boot_b` 刷入，全程不需要 Xcode、Clang 或 Docker。
+在具备已解锁 bootloader 和 root 的一加 Ace 6（PLQ110）上，可按[体验说明](docs/user-guide.md)在 **macOS 或 Linux**（Windows 请用 WSL，未验证）上使用 `tools/release/assemble.py` 合成你这台手机专属的引导镜像并完成 `boot_b` 刷入，全程不需要 Xcode、Clang 或 Docker。
 
 - 手机：已解锁 bootloader 并获取 root 的一加 Ace 6（`PLQ110`，全容量通用）。
-- 电脑：Windows 10/11、macOS 或 Linux，装有 Python 3.10+、7-Zip 23+、`adb` 与 `fastboot`。
+- 电脑：macOS 或 Linux（Windows 请用 WSL，未验证），装有 Python 3.10+、7-Zip 23+、`adb` 与 `fastboot`。
 - 首次安装需从 Android 的 `userdata` 划出 iOS 系统盘（16 GiB）、数据盘与 `darwin_nvram`（32 MiB），操作前请务必按[分区备份与恢复](docs/backup/README.md)备份 `boot_a`、`boot_b`、`vbmeta_b` 及个人数据。
 
 体验说明第 1 节提供了可直接交给 AI Agent 的分步执行提示词。
 
 ## 3. 开发
 
-从源码增量构建 Ace 6 内核、`md1` 辅助卷、Mu-Silicium UEFI、`boot.img` 以及跨平台 Release 包，步骤见[开发指南](docs/development.md)。
+从源码增量构建 Ace 6 内核、`md1` 辅助卷、Mu-Silicium UEFI、`boot.img` 以及 Release 包，步骤见[开发指南](docs/development.md)。
 
 - [文档入口](docs/README.md)：体验说明、开发指南、硬件架构与差异对照（`docs/plan/`）、移植分析（`docs/analysis/`）、待办清单（`docs/backlog/`）与实机进度记录（`docs/progress/`）。
 - `devices/ace6/`：Ace 6 板级驱动、UFS 桥接、USB 桥接、开机菜单、`V54AP` 身份表及 XNU 26 覆盖源码。
 - `tools/ace6/`：Ace 6 采集、内核增量构建、`md1` 打包、Mu-Silicium UEFI 封装、通用刷机与宿主单元测试脚本。
-- `tools/release/`：跨平台（Windows / macOS / Linux）Release 合成工具（`assemble.py`、`ace6_camera.py`、`ace6_shim.py`）与维护者打包脚本（`build-release.py`）。
+- `tools/release/`：Release 合成工具（`assemble.py`、`ace6_camera.py`、`ace6_shim.py`）与维护者打包脚本（`build-release.py`）。
 - `tools/k90auto/`：含 `rsh.py` 等活机远程调试工具。
 
 ## 4. 仓库与许可

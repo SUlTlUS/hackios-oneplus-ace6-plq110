@@ -113,9 +113,12 @@ BUNDLED_TOOLS = [
     "hackios-xnu-kernel/xnuloader/wifi_mac.py",
     "hackios-xnu-kernel/tools/mk-fw-wifi.py",
     "hackios-xnu-kernel/tools/mk-fw-bt.py",
+    "hackios-xnu-kernel/tools/camsensor.py",
+    "hackios-xnu-kernel/tools/camtuning.py",
     "hackios-xnu-kernel/tools/userdata-dual-carve.py",
     "hackios-xnu-kernel/prebuilt/avb/avbtool.py",
     "hackios-xnu-userland/tools/apfs/mkapfs.py",
+    "hackios-xnu-userland/tools/apfs/annfs-to-apfs.py",
     "hackios-xnu-userland/ios26/full-system.py",
 ]
 

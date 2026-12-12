@@ -6,6 +6,10 @@ usage: assemble.py ipsw DIR
            into DIR and decrypts them (about 10.4 GB of downloads, 15 GB on disk)
        assemble.py wifi-mac [--serial SERIAL] -o FILE
            saves wlan0's permanent address from the phone running Android
+       assemble.py backup [--serial SERIAL] [--full] -o DIR
+           backs up PLQ110 boot/vbmeta/GPT partitions over adb exec-out (Windows-safe)
+       assemble.py pull-fw [--serial SERIAL] -o DIR
+           pulls runtime.dtb, Wi-Fi MAC and PLQ110 hardware firmware over adb (Windows-safe)
        assemble.py build --ipsw DIR --dtb FILE --modem IMG --bluetooth IMG --zap FILE
                          [--iris FILE] [--camera DIR] [--wifi-mac-file FILE]
                          [--display {1320x2868,1272x2800}] [-o DIR]
@@ -65,7 +69,7 @@ BASE_CMDLINE = (
     "small_cores_after=0 ufs=2 ufs_native=1 ufs_write=1 adreno8=23 adreno8_pause=0 adreno8_fine=0 "
     "adreno8_watch=0 adreno8_keep=1 adreno8_return=0 adreno8_speed=14 adreno8_secure_preflight=4 "
     "adreno8_inflight=8 gpu_coherent=1 gpu_log=0 metal=1 cpufreq=1 battery=1 outbox_mb=4 fb_dcs=4 "
-    "fb_flip=2 fb_dpu_scale=1 fb_queue=2 fb_beat=0 fb_threads=2 fb_hz=120 fb_ca_hz=120 dl_max=1 "
+    "fb_flip=2 fb_rows=0 fb_beat=0 fb_threads=2 fb_hz=120 fb_ca_hz=120 dl_max=1 "
     "fbwidth=1320 fbheight=2868 fbpitch=460 touchscreen=1 touch_lat=0 ace6_buttons=1 "
     "lowdma=0xa8000000 lowdma_mb=128 pcie=10 pcie_power=1 pcie_sleep_clock=board "
     "pcie_smps_hpm=1 pcie_bt_en=1 pcie_aop_pdc=1 pcie_rddm=1 pcie_bdf=bdwlang.elf "
@@ -282,6 +286,113 @@ def export_wifi_mac(serial: str | None, output: Path) -> None:
     say(f"saved the permanent wlan0 address to {output}")
 
 
+def _adb_exec_out_to_file(dev: str, remote_cmd: str, dst: Path, compress_gz: bool = False) -> int:
+    """Stream binary output from Android via `adb exec-out` (binary-safe on Windows)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(["adb", "-s", dev, "exec-out", remote_cmd],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None and proc.stderr is not None
+    written = 0
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    try:
+        if compress_gz:
+            with gzip.open(tmp, "wb", compresslevel=1) as out:
+                for chunk in iter(lambda: proc.stdout.read(1 << 20), b""):
+                    out.write(chunk)
+                    written += len(chunk)
+        else:
+            with tmp.open("wb") as out:
+                for chunk in iter(lambda: proc.stdout.read(1 << 20), b""):
+                    out.write(chunk)
+                    written += len(chunk)
+        err = proc.stderr.read()
+        rc = proc.wait()
+        if rc != 0 or written == 0:
+            raise SystemExit(
+                f"adb exec-out failed for {dst.name} (rc={rc}, bytes={written}): "
+                f"{err.decode('utf-8', errors='replace').strip()}"
+            )
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return written
+
+
+def backup_partitions(serial: str | None, output: Path, full: bool) -> None:
+    """Back up PLQ110 stock partitions and LUN 0/4 GPT headers (cross-platform)."""
+    dev = resolve_adb_serial(serial)
+    output.mkdir(parents=True, exist_ok=True)
+    parts = [
+        "boot_a", "boot_b", "vbmeta_a", "vbmeta_b",
+        "init_boot_a", "init_boot_b", "vendor_boot_a", "vendor_boot_b",
+        "dtbo_a", "dtbo_b",
+    ]
+    records = {}
+    for part in parts:
+        dst = output / f"{part}.img"
+        say(f"backing up {part} -> {dst.name}")
+        _adb_exec_out_to_file(dev, f"su -c 'dd if=/dev/block/by-name/{part} bs=4096 2>/dev/null'", dst)
+        records[dst.name] = {"bytes": dst.stat().st_size, "sha256": digest(dst)}
+    for name, blk in (("lun0-gpt-head.bin", "/dev/block/sda"), ("lun4-gpt-head.bin", "/dev/block/sde")):
+        dst = output / name
+        say(f"backing up {name}")
+        _adb_exec_out_to_file(dev, f"su -c 'dd if={blk} bs=4096 count=34 2>/dev/null'", dst)
+        records[dst.name] = {"bytes": dst.stat().st_size, "sha256": digest(dst)}
+    if full:
+        for part in ("modem_a", "bluetooth_a", "modemst1", "modemst2", "fsg", "persist"):
+            dst = output / f"{part}.img.gz"
+            say(f"backing up {part} (gzip) -> {dst.name}")
+            _adb_exec_out_to_file(
+                dev, f"su -c 'dd if=/dev/block/by-name/{part} bs=4096 2>/dev/null'", dst, compress_gz=True
+            )
+            records[dst.name] = {"bytes": dst.stat().st_size, "sha256": digest(dst)}
+    (output / "manifest.json").write_text(json.dumps({"files": records}, indent=2) + "\n", encoding="utf-8")
+    sums = "".join(f"{meta['sha256']}  {name}\n" for name, meta in sorted(records.items()))
+    (output / "SHA256SUMS").write_text(sums, encoding="utf-8")
+    say(f"backup complete: {output} ({len(records)} files, manifest.json & SHA256SUMS written)")
+
+
+def pull_firmware(serial: str | None, output: Path) -> None:
+    """Pull PLQ110 runtime.dtb, Wi-Fi MAC, and vendor firmware over adb (cross-platform)."""
+    dev = resolve_adb_serial(serial)
+    output.mkdir(parents=True, exist_ok=True)
+    priv = output / "private"
+    if not (priv / "runtime.dtb").is_file():
+        say("capturing runtime.dtb and iomem.txt")
+        run([sys.executable, RELEASE / "tools/ace6/capture.py", "--serial", dev, "--out", priv])
+    export_wifi_mac(dev, output / "wifi-mac.txt")
+
+    cam_dir = output / "camera"
+    cam_dir.mkdir(parents=True, exist_ok=True)
+    for remote, local in (
+        ("/odm/firmware/gen80000_zap.mbn", output / "gen80000_zap.mbn"),
+        ("/odm/lib64/camera/com.qti.sensormodule.ktmFront.bin", cam_dir / "com.qti.sensormodule.ktmFront.bin"),
+        ("/odm/lib64/camera/com.qti.sensormodule.ktmMain.bin", cam_dir / "com.qti.sensormodule.ktmMain.bin"),
+    ):
+        say(f"pulling {remote}")
+        run(["adb", "-s", dev, "pull", remote, local], stdout=subprocess.DEVNULL)
+
+    res = subprocess.run(
+        ["adb", "-s", dev, "shell", "find /odm/firmware /vendor/firmware -name vpu35_4v.mbn 2>/dev/null"],
+        capture_output=True, text=True, check=False,
+    )
+    iris_paths = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    if iris_paths:
+        say(f"pulling {iris_paths[0]}")
+        run(["adb", "-s", dev, "pull", iris_paths[0], output / "vpu35_4v.mbn"], stdout=subprocess.DEVNULL)
+    else:
+        say("warning: vpu35_4v.mbn not found under /odm/firmware or /vendor/firmware")
+
+    for part in ("modem_a", "bluetooth_a"):
+        dst = output / f"{part}.img.gz"
+        say(f"streaming {part} -> {dst.name}")
+        _adb_exec_out_to_file(
+            dev, f"su -c 'dd if=/dev/block/by-name/{part} bs=4096 2>/dev/null'", dst, compress_gz=True
+        )
+    say(f"firmware ready in {output}")
+
+
 def cmdline_for_device(display: str, wifi_mac: str | None, extra: str = "") -> str:
     if display not in DISPLAY_PROFILES:
         raise SystemExit(f"unsupported display profile: {display}")
@@ -484,6 +595,15 @@ def main() -> None:
     p.add_argument("--serial", default=None, help="Android device serial (default: ANDROID_SERIAL or sole device)")
     p.add_argument("-o", "--output", type=Path, required=True, help="local address file")
 
+    p = sub.add_parser("backup", help="back up stock boot/vbmeta/GPT partitions over adb (Windows-safe)")
+    p.add_argument("--serial", default=None, help="Android device serial (default: ANDROID_SERIAL or sole device)")
+    p.add_argument("--full", action="store_true", help="also back up modem_a/bluetooth_a/modemst1/modemst2/fsg/persist")
+    p.add_argument("-o", "--output", type=Path, default=Path("ace6-backup"), help="backup output directory")
+
+    p = sub.add_parser("pull-fw", help="pull runtime.dtb, Wi-Fi MAC and hardware firmware over adb (Windows-safe)")
+    p.add_argument("--serial", default=None, help="Android device serial (default: ANDROID_SERIAL or sole device)")
+    p.add_argument("-o", "--output", type=Path, default=Path("fw"), help="firmware output directory")
+
     p = sub.add_parser("build", help="make root.apfs, ram-verify.img and boot-ios.img")
     p.add_argument("--ipsw", type=Path, required=True, help="directory with os.dmg, systemos.dmg, appos.dmg")
     p.add_argument("--dtb", type=Path, required=True, help="this PLQ110's runtime.dtb (from capture.py)")
@@ -506,6 +626,10 @@ def main() -> None:
         fetch_ipsw(args.dir)
     elif args.command == "wifi-mac":
         export_wifi_mac(args.serial, args.output)
+    elif args.command == "backup":
+        backup_partitions(args.serial, args.output, args.full)
+    elif args.command == "pull-fw":
+        pull_firmware(args.serial, args.output)
     else:
         build(args)
 
