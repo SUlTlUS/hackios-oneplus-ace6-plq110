@@ -232,7 +232,7 @@ def extract() -> dict:
     return manifest
 
 
-if __name__ == '__main__':
+def main():
     m = extract()
     print(json.dumps({
         'out_dir': str(OUT_DIR),
@@ -241,3 +241,7 @@ if __name__ == '__main__':
         'required_verified': len(REQUIRED_DXES),
         'raw_files': sorted(m['raw_files'].keys()),
     }, indent=2))
+
+
+if __name__ == '__main__':
+    main()

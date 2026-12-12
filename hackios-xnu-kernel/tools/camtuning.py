@@ -98,7 +98,7 @@ def references(syms):
     return [(rg, bg, cct) for (rg, bg), cct in zip(points, REFERENCE_CCTS)]
 
 
-def v5_tables(data):
+def v5_tables(data, colour_module='cc14_ipe_v2'):
     """(colour matrix tree, lens shading tree, reference lights) of a V5.2.1 tuning file, as module() and
     references() give them
 
@@ -137,7 +137,7 @@ def v5_tables(data):
         return [(lux[0], lux[1], [(c[0], c[1], struct.unpack_from('<%df' % floats, value[c[5]])) for c in children(lux)])
                 for lux in children(node)]
 
-    ccm = tree('cc14_ipe_v2', 9)
+    ccm = tree(colour_module, 9)
     lsc = tree('lsc502_tfe_v2', 4 * GRID)
     for _, _, ranges in lsc:
         for _, _, grids in ranges:
@@ -190,7 +190,11 @@ def main():
     if len(sys.argv) not in (3, 5):
         sys.exit(__doc__)
     data = open(sys.argv[1], 'rb').read()
-    if data.startswith(b'QTI Chromatix Header') and b'Parameter Parser V5.2.1' in data[:0x60]:
+    if data.startswith(b'QTI Chromatix Header') and b'Parameter Parser V5.6.1' in data[:0x60]:
+        if len(sys.argv) == 5:
+            sys.exit('camtuning.py: V5.6.1 uses the full sensor grid; a mode is not supported')
+        ccm, lsc, refs = v5_tables(data, 'cc13_ofe_v2')
+    elif data.startswith(b'QTI Chromatix Header') and b'Parameter Parser V5.2.1' in data[:0x60]:
         ccm, lsc, refs = v5_tables(data)
     elif data.startswith(b'QTI Chromatix Header') and b'Parameter Parser V3.0.1' in data[:0x60]:
         syms = symbols(data)

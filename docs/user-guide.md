@@ -40,7 +40,7 @@ tar xzf hackios-ace6-vX.Y.Z.tar.gz
 cd hackios-ace6-vX.Y.Z
 ```
 
-- 包内包含预编译内核、Mu-Silicium UEFI、`boot-shim.bin`、启动卷与合成脚本，**不含** Apple iOS 系统文件与一加原厂固件。下文命令均在解包后的根目录执行。
+- 包内包含预编译内核、Mu-Silicium UEFI 模板、`boot-shim.bin`、启动卷与合成脚本，**不含** Apple iOS 系统文件与一加原厂固件。下文命令均在解包后的根目录执行。
 
 ## 4. 准备 iOS 系统镜像（23G90）
 
@@ -62,11 +62,13 @@ Android 开机并连接电脑后，使用 `assemble.py` 完成原厂分区备份
 # 1. 备份原厂 boot/vbmeta/GPT 分区（生成 ace6-backup/manifest.json 与 SHA256SUMS）
 python3 tools/release/assemble.py backup --full -o ace6-backup
 
-# 2. 一键提取 runtime.dtb、出厂 Wi-Fi MAC、GPU/VPU/相机模块与 modem_a/bluetooth_a 固件
+# 2. 一键提取 runtime.dtb、原厂 UEFI、出厂 Wi-Fi MAC、GPU/VPU/相机模块与 modem_a/bluetooth_a 固件
 python3 tools/release/assemble.py pull-fw -o fw
 ```
 
 若电脑连接了多台 Android 设备，为命令加上 `--serial "$ANDROID_SERIAL"` 或提前设置 `ANDROID_SERIAL` 环境变量。
+
+相机配方从 `fw/camera/` 的 `ktmFront`、`ktmMain`、`ktmWideF` 传感器模组文件及 `ktmFront`、`ktmMain`、`ktmWide` 调校文件生成，原始文件与生成的固件都只保留在本机。
 
 ## 6. 合成你这台手机的引导镜像
 
@@ -76,6 +78,7 @@ python3 tools/release/assemble.py pull-fw -o fw
 python3 tools/release/assemble.py build \
   --ipsw ipsw \
   --dtb fw/private/runtime.dtb \
+  --uefi fw/private/uefi.img \
   --modem fw/modem_a.img.gz \
   --bluetooth fw/bluetooth_a.img.gz \
   --zap fw/gen80000_zap.mbn \
@@ -85,6 +88,8 @@ python3 tools/release/assemble.py build \
   --display 1320x2868 \
   -o out
 ```
+
+合成时会从本机 UEFI 镜像提取原厂 DXE 和配置，并逐项核对是否与发布配方匹配；如果手机固件版本不匹配，脚本会停止并指出对应文件。
 
 合成完成后 `out/` 目录下会生成三个文件：
 

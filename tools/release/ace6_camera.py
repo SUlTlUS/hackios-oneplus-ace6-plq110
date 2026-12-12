@@ -17,6 +17,7 @@ import struct
 PROFILES = {
     "front": (2, 4, 1, 6440),    # Sony IMX471 (ktmFront.bin, mode 1 -> 2304x1728@30fps RAW10)
     "back": (1, 24, 10, 16136),  # Sony IMX906 (ktmMain.bin, mode 10 -> 1728x1296@30fps RAW10)
+    "ultrawide": (3, 2, 2, 2456),  # OV08D10 (ktmWideF.bin, mode 2)
 }
 
 BAYER_FROM_CFA = {1: 3, 2: 2, 3: 1, 4: 0}
@@ -65,10 +66,10 @@ def build_profile(src_path: Path, role: str) -> tuple[bytes, str]:
             words = struct.unpack_from("<14I", entry, 0)
             values = list(struct.unpack_from(f"<{words[7]}I", val(words[8]), 0))
             slave_override, delay_raw = opt(entry, 0), opt(entry, 48)
-            if slave_override is not None or words[7] != 1 or words[9] != 2 or words[10] != 1 or words[11] not in (0, 2):
+            if slave_override is not None or words[7] != 1 or words[9] not in (1, 2) or words[10] != 1 or words[11] not in (0, 2):
                 raise ValueError(f"{src_path.name}: unsupported register entry format")
             delay_us = 0 if delay_raw is None else struct.unpack("<I", delay_raw)[0]
-            out += struct.pack("<HHBBBBI", words[6], values[0], 2, 1, 0, 0, delay_us)
+            out += struct.pack("<HHBBBBI", words[6], values[0], words[9], 1, 0, 0, delay_us)
             count += 1
         return bytes(out), count
 
